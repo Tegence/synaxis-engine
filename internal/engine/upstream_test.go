@@ -43,6 +43,23 @@ func TestUpstreamRejectsLoopbackByDefault(t *testing.T) {
 	}
 }
 
+func TestDefaultUpstreamTransportIsSharedAndHardened(t *testing.T) {
+	first, ok := defaultUpstreamTransport().(*http.Transport)
+	if !ok || first == nil {
+		t.Fatalf("defaultUpstreamTransport() = %T, want non-nil *http.Transport", defaultUpstreamTransport())
+	}
+	second, ok := defaultUpstreamTransport().(*http.Transport)
+	if !ok || second != first {
+		t.Fatalf("defaultUpstreamTransport() returned a distinct transport instance (%p vs %p)", first, second)
+	}
+	if first.Proxy != nil {
+		t.Fatal("shared upstream transport must disable Proxy")
+	}
+	if first.DialContext == nil {
+		t.Fatal("shared upstream transport must preserve SSRF-safe DialContext")
+	}
+}
+
 // newMockUpstream returns an MCP server (one "search" tool) fronted by a Bearer
 // check that 401s unless the presented token equals *validToken. Flipping
 // *validToken simulates a token rotation that only a re-dial can pick up.

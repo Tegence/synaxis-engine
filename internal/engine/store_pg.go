@@ -26,6 +26,11 @@ type PgStore struct {
 	// succeeds, so a partially constructed store never owns a worker.
 	audit *auditWriter
 
+	// bootID is random per process and stamped on the approvals it parks
+	// (pending_calls.owner_boot_id), so operators can tell which Engine process
+	// owned a call that boot recovery cancelled.
+	bootID string
+
 	poolCloseOnce           sync.Once
 	poolCloseAfterAuditOnce sync.Once
 }
@@ -48,456 +53,6 @@ func (s *PgStore) enc(v string) (string, error)      { return s.cipher.Encrypt(v
 func (s *PgStore) dec(v string) (string, error)      { return s.cipher.Decrypt(v) }
 func (s *PgStore) encBytes(v []byte) ([]byte, error) { return s.cipher.EncryptBytes(v) }
 func (s *PgStore) decBytes(v []byte) ([]byte, error) { return s.cipher.DecryptBytes(v) }
-
-func (s *PgStore) encryptAccountSecrets(a Account) (clientSecret, accessToken, refreshToken, bearerToken string, err error) {
-	if clientSecret, err = s.enc(a.ClientSecret); err != nil {
-		return "", "", "", "", fmt.Errorf("encrypt client secret: %w", err)
-	}
-	if accessToken, err = s.enc(a.AccessToken); err != nil {
-		return "", "", "", "", fmt.Errorf("encrypt access token: %w", err)
-	}
-	if refreshToken, err = s.enc(a.RefreshToken); err != nil {
-		return "", "", "", "", fmt.Errorf("encrypt refresh token: %w", err)
-	}
-	if bearerToken, err = s.enc(a.BearerToken); err != nil {
-		return "", "", "", "", fmt.Errorf("encrypt bearer token: %w", err)
-	}
-	return clientSecret, accessToken, refreshToken, bearerToken, nil
-}
-
-// EncryptExisting re-writes every account so any legacy plaintext token columns,
-// recorded payloads, and audit error/decision metadata become encrypted.
-// Idempotent: already-encrypted values are authenticated and left as-is. A
-// malformed ciphertext or a wrong key stops the migration; silently skipping
-// it would make a hosted Engine appear healthy while credentials were
-// unavailable.
-func (s *PgStore) EncryptExisting(ctx context.Context) error {
-	if s.cipher == nil {
-		return ErrCipherUnavailable
-	}
-	rows, err := s.pool.Query(ctx, `SELECT `+accountCols+` FROM narthex_accounts ORDER BY name`)
-	if err != nil {
-		return fmt.Errorf("list accounts for encryption migration: %w", err)
-	}
-	var accounts []Account
-	for rows.Next() {
-		a, err := s.scanAccount(rows)
-		if err != nil {
-			rows.Close()
-			return fmt.Errorf("read account for encryption migration: %w", err)
-		}
-		accounts = append(accounts, a)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return fmt.Errorf("iterate accounts for encryption migration: %w", err)
-	}
-	rows.Close()
-	for _, a := range accounts {
-		if err := s.Upsert(ctx, a); err != nil { // Upsert re-encrypts
-			return fmt.Errorf("encrypt account %q: %w", a.Name, err)
-		}
-	}
-	if err := s.encryptExistingPendingCalls(ctx); err != nil {
-		return err
-	}
-	if err := s.encryptExistingCallPayloads(ctx); err != nil {
-		return err
-	}
-	if err := s.encryptExistingLibraryPrivateFields(ctx); err != nil {
-		return err
-	}
-	if err := s.backfillEncryptedLibraryArtifactSurfaceIDs(ctx); err != nil {
-		return err
-	}
-	// The manifest backfill runs last: it only measures skill versions and
-	// must not sit in front of the ownership backfills that startup
-	// serialization tests observe waiting on the client registry lock.
-	return s.backfillLibrarySkillVersionManifests(ctx)
-}
-
-// backfillPlainLibraryArtifactSurfaceIDs covers self-hosted PgStores that do
-// not enable at-rest encryption. It intentionally uses only an exact existing
-// client ID/subject match; encrypted legacy provenance is handled later by the
-// cipher-aware startup migration below.
-func (s *PgStore) backfillPlainLibraryArtifactSurfaceIDs(ctx context.Context) error {
-	_, err := s.pool.Exec(ctx, `
-UPDATE narthex_library_artifacts AS artifact
-SET agent_surface_id=run.surface_ref
-FROM narthex_library_runs AS run
-JOIN narthex_mcp_clients AS client ON client.id=run.surface_ref AND client.subject=run.actor_ref
-WHERE artifact.agent_surface_id=''
-  AND artifact.origin='agent_direct'
-  AND artifact.run_id=run.id
-  AND run.origin='agent_direct'
-  AND artifact.created_by=run.actor_ref`)
-	return err
-}
-
-// backfillEncryptedLibraryArtifactSurfaceIDs is the same conservative
-// migration after a cipher is configured. Actor/surface refs are private
-// AES-GCM values, so a queryable opaque client ID can only be populated after
-// authenticating/decrypting both sides in-process.
-func (s *PgStore) backfillEncryptedLibraryArtifactSurfaceIDs(ctx context.Context) error {
-	type candidate struct {
-		artifactID string
-		createdBy  string
-		actorRef   string
-		surfaceRef string
-	}
-	rows, err := s.pool.Query(ctx, `
-SELECT artifact.id,artifact.created_by,run.actor_ref,run.surface_ref
-FROM narthex_library_artifacts AS artifact
-JOIN narthex_library_runs AS run ON run.id=artifact.run_id
-WHERE artifact.agent_surface_id=''
-  AND artifact.origin='agent_direct'
-  AND run.origin='agent_direct'
-ORDER BY artifact.id`)
-	if err != nil {
-		return fmt.Errorf("list Library artifact surface projections: %w", err)
-	}
-	var candidates []candidate
-	for rows.Next() {
-		var raw candidate
-		if err := rows.Scan(&raw.artifactID, &raw.createdBy, &raw.actorRef, &raw.surfaceRef); err != nil {
-			rows.Close()
-			return fmt.Errorf("read Library artifact surface projection: %w", err)
-		}
-		candidates = append(candidates, raw)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return fmt.Errorf("iterate Library artifact surface projections: %w", err)
-	}
-	rows.Close()
-	for _, raw := range candidates {
-		createdBy, err := s.dec(raw.createdBy)
-		if err != nil {
-			return fmt.Errorf("decrypt Library artifact %q creator for surface projection: %w", raw.artifactID, err)
-		}
-		actorRef, err := s.dec(raw.actorRef)
-		if err != nil {
-			return fmt.Errorf("decrypt Library artifact %q run actor for surface projection: %w", raw.artifactID, err)
-		}
-		surfaceRef, err := s.dec(raw.surfaceRef)
-		if err != nil {
-			return fmt.Errorf("decrypt Library artifact %q run surface for surface projection: %w", raw.artifactID, err)
-		}
-		if createdBy != actorRef || surfaceRef == "" {
-			continue
-		}
-		var matches bool
-		if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM narthex_mcp_clients WHERE id=$1 AND subject=$2)`, surfaceRef, actorRef).Scan(&matches); err != nil {
-			return fmt.Errorf("verify Library artifact %q client surface: %w", raw.artifactID, err)
-		}
-		if !matches {
-			continue
-		}
-		if _, err := s.pool.Exec(ctx, `UPDATE narthex_library_artifacts SET agent_surface_id=$2 WHERE id=$1 AND agent_surface_id=''`, raw.artifactID, surfaceRef); err != nil {
-			return fmt.Errorf("write Library artifact %q surface projection: %w", raw.artifactID, err)
-		}
-	}
-	return nil
-}
-
-// encryptExistingLibraryPrivateFields upgrades portable Library authored text,
-// generated/manual drafts, evaluation annotations, artifact metadata/body,
-// and user/agent provenance identifiers that were written before an Engine
-// enabled ENGINE_ENCRYPTION_KEY. The rows remain readable during the migration
-// because Cipher.Decrypt accepts legacy plaintext, but a successful hosted
-// startup must not leave a second private text or provenance store in
-// plaintext.
-func (s *PgStore) encryptExistingLibraryPrivateFields(ctx context.Context) error {
-	type libraryPayload struct{ id, content string }
-
-	upgrade := func(table, column, label string) error {
-		rows, err := s.pool.Query(ctx, `SELECT id,`+column+` FROM `+table+` ORDER BY id`)
-		if err != nil {
-			return fmt.Errorf("list library %s for encryption migration: %w", label, err)
-		}
-		var payloads []libraryPayload
-		for rows.Next() {
-			var payload libraryPayload
-			if err := rows.Scan(&payload.id, &payload.content); err != nil {
-				rows.Close()
-				return fmt.Errorf("read library %s for encryption migration: %w", label, err)
-			}
-			payloads = append(payloads, payload)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return fmt.Errorf("iterate library %s for encryption migration: %w", label, err)
-		}
-		rows.Close()
-		for _, payload := range payloads {
-			encrypted, err := s.enc(payload.content)
-			if err != nil {
-				return fmt.Errorf("encrypt library %s %q: %w", label, payload.id, err)
-			}
-			if encrypted == payload.content {
-				continue
-			}
-			if _, err := s.pool.Exec(ctx, `UPDATE `+table+` SET `+column+`=$2 WHERE id=$1`, payload.id, encrypted); err != nil {
-				return fmt.Errorf("write encrypted library %s %q: %w", label, payload.id, err)
-			}
-		}
-		return nil
-	}
-
-	if err := upgrade("narthex_library_skills", "name", "skill name"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_skills", "description", "skill description"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_skills", "created_by", "skill created by"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_skill_versions", "content", "skill version"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_skill_versions", "created_by", "skill version created by"); err != nil {
-		return err
-	}
-	for _, column := range []string{"changelog", "generator", "model"} {
-		if err := upgrade("narthex_library_skill_versions", column, "skill version "+column); err != nil {
-			return err
-		}
-	}
-	for _, column := range []string{"rationale", "assumptions"} {
-		if err := upgrade("narthex_library_skill_drafts", column, "skill draft "+column); err != nil {
-			return err
-		}
-	}
-	for _, column := range []string{"title", "summary", "content", "rationale", "assumptions", "generator", "model", "source_artifact_id", "source_artifact_version_id", "source_artifact_digest", "created_by"} {
-		if err := upgrade("narthex_library_artifact_drafts", column, "artifact draft "+column); err != nil {
-			return err
-		}
-	}
-	for _, column := range []string{"changelog", "generator", "model", "review_comment"} {
-		if err := upgrade("narthex_library_artifact_versions", column, "artifact version "+column); err != nil {
-			return err
-		}
-	}
-	if err := upgrade("narthex_library_skill_drafts", "name", "skill draft name"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_skill_drafts", "description", "skill draft description"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_skill_drafts", "content", "draft"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_skill_drafts", "generator", "draft generator"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_skill_drafts", "model", "draft model"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_skill_drafts", "created_by", "skill draft created by"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_skill_bindings", "created_by", "skill binding created by"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_skill_evaluations", "evaluator", "skill evaluation evaluator"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_skill_evaluations", "summary", "skill evaluation summary"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_skill_evaluations", "created_by", "skill evaluation created by"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_runs", "actor_ref", "run actor reference"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_runs", "surface_ref", "run surface reference"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_runs", "source_artifact_id", "run source artifact"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_runs", "source_artifact_version_id", "run source artifact version"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_runs", "source_artifact_digest", "run source artifact digest"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_artifacts", "title", "artifact title"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_artifacts", "summary", "artifact summary"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_artifacts", "created_by", "artifact created by"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_artifacts", "source_artifact_id", "artifact source artifact"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_artifacts", "source_artifact_version_id", "artifact source artifact version"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_artifacts", "source_artifact_digest", "artifact source artifact digest"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_artifact_versions", "body", "artifact version"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_artifact_versions", "created_by", "artifact version created by"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_artifact_versions", "reviewed_by", "artifact version reviewed by"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_artifact_grants", "created_by", "artifact grant created by"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_artifact_grants", "revoked_by", "artifact grant revoked by"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_memories", "created_by", "memory created by"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_memories", "reviewed_by", "memory reviewed by"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_memory_versions", "content", "memory version content"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_memory_versions", "source_run_id", "memory source run"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_memory_versions", "source_artifact_id", "memory source artifact"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_memory_versions", "source_artifact_version_id", "memory source artifact version"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_memory_versions", "source_digest", "memory source digest"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_memory_versions", "created_by", "memory version created by"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_memory_grants", "created_by", "memory grant created by"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_memory_grants", "revoked_by", "memory grant revoked by"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_mcp_client_skill_authoring_leases", "granted_by", "MCP client skill authoring grant actor"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_mcp_client_skill_authoring_leases", "revoked_by", "MCP client skill authoring revoke actor"); err != nil {
-		return err
-	}
-	if err := upgrade("narthex_library_mcp_client_skill_authoring_audit_events", "actor_ref", "MCP client skill authoring audit actor"); err != nil {
-		return err
-	}
-	return s.encryptExistingLibraryArtifactMedia(ctx)
-}
-
-// encryptExistingPendingCalls covers args plus the decided_by/decision_note
-// approval-decision metadata added alongside audit-at-rest encryption. Those
-// two columns are write-once (set only at decision time, never UPDATEd
-// again), so a row decided before this migration existed would otherwise stay
-// plaintext forever without this pass.
-func (s *PgStore) encryptExistingPendingCalls(ctx context.Context) error {
-	rows, err := s.pool.Query(ctx, `SELECT id,args,decided_by,decision_note FROM pending_calls ORDER BY id`)
-	if err != nil {
-		return fmt.Errorf("list pending calls for encryption migration: %w", err)
-	}
-	type pendingPayload struct{ id, args, decidedBy, decisionNote string }
-	var payloads []pendingPayload
-	for rows.Next() {
-		var payload pendingPayload
-		if err := rows.Scan(&payload.id, &payload.args, &payload.decidedBy, &payload.decisionNote); err != nil {
-			rows.Close()
-			return fmt.Errorf("read pending call for encryption migration: %w", err)
-		}
-		payloads = append(payloads, payload)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return fmt.Errorf("iterate pending calls for encryption migration: %w", err)
-	}
-	rows.Close()
-	for _, payload := range payloads {
-		args, err := s.enc(payload.args)
-		if err != nil {
-			return fmt.Errorf("encrypt pending call %q arguments: %w", payload.id, err)
-		}
-		decidedBy, err := s.enc(payload.decidedBy)
-		if err != nil {
-			return fmt.Errorf("encrypt pending call %q decider: %w", payload.id, err)
-		}
-		decisionNote, err := s.enc(payload.decisionNote)
-		if err != nil {
-			return fmt.Errorf("encrypt pending call %q decision note: %w", payload.id, err)
-		}
-		if args == payload.args && decidedBy == payload.decidedBy && decisionNote == payload.decisionNote {
-			continue
-		}
-		if _, err := s.pool.Exec(ctx, `UPDATE pending_calls SET args=$2,decided_by=$3,decision_note=$4 WHERE id=$1`,
-			payload.id, args, decidedBy, decisionNote); err != nil {
-			return fmt.Errorf("write encrypted pending call %q: %w", payload.id, err)
-		}
-	}
-	return nil
-}
-
-// encryptExistingCallPayloads covers args/result plus the error column that
-// encryptAuditFields now encrypts on write. error is write-once (set only at
-// insert, never UPDATEd again), so a row logged before this migration existed
-// would otherwise stay plaintext forever without this pass.
-func (s *PgStore) encryptExistingCallPayloads(ctx context.Context) error {
-	rows, err := s.pool.Query(ctx, `SELECT id,args,result,error FROM tool_calls ORDER BY id`)
-	if err != nil {
-		return fmt.Errorf("list call payloads for encryption migration: %w", err)
-	}
-	type callPayload struct {
-		id                   int64
-		args, result, errTxt string
-	}
-	var payloads []callPayload
-	for rows.Next() {
-		var payload callPayload
-		if err := rows.Scan(&payload.id, &payload.args, &payload.result, &payload.errTxt); err != nil {
-			rows.Close()
-			return fmt.Errorf("read call payload for encryption migration: %w", err)
-		}
-		payloads = append(payloads, payload)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return fmt.Errorf("iterate call payloads for encryption migration: %w", err)
-	}
-	rows.Close()
-	for _, payload := range payloads {
-		args, err := s.enc(payload.args)
-		if err != nil {
-			return fmt.Errorf("encrypt call %d arguments: %w", payload.id, err)
-		}
-		result, err := s.enc(payload.result)
-		if err != nil {
-			return fmt.Errorf("encrypt call %d result: %w", payload.id, err)
-		}
-		errTxt, err := s.enc(payload.errTxt)
-		if err != nil {
-			return fmt.Errorf("encrypt call %d error: %w", payload.id, err)
-		}
-		if args == payload.args && result == payload.result && errTxt == payload.errTxt {
-			continue
-		}
-		if _, err := s.pool.Exec(ctx, `UPDATE tool_calls SET args=$2,result=$3,error=$4 WHERE id=$1`,
-			payload.id, args, result, errTxt); err != nil {
-			return fmt.Errorf("write encrypted call %d payload: %w", payload.id, err)
-		}
-	}
-	return nil
-}
 
 // Engine schema DDL, in this file and in the other *_pg.go schema consts, is
 // idempotent and runs in full on every start (NewPgStore). It must also run
@@ -560,6 +115,8 @@ const accountsMigrate = `
 ALTER TABLE narthex_accounts ADD COLUMN IF NOT EXISTS disabled_tools TEXT[];
 ALTER TABLE narthex_accounts ADD COLUMN IF NOT EXISTS tool_overrides JSONB NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE narthex_accounts ADD COLUMN IF NOT EXISTS read_only BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE narthex_accounts ADD COLUMN IF NOT EXISTS member_credentials BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE narthex_accounts ADD COLUMN IF NOT EXISTS caller_delegated BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE narthex_accounts ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL DEFAULT '';
 ALTER TABLE narthex_accounts ADD COLUMN IF NOT EXISTS connection_namespace_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE narthex_accounts ADD COLUMN IF NOT EXISTS connection_scope TEXT NOT NULL DEFAULT 'shared';
@@ -586,6 +143,65 @@ BEGIN
     END IF;
 END $$;`
 
+// Each member's own upstream credential for an account in member-credential
+// mode. Tokens are encrypted like the account's own; deleting the account
+// deletes them, and incarnation_id keeps a recreated account from inheriting
+// them.
+const memberCredentialsSchema = `
+CREATE TABLE IF NOT EXISTS narthex_account_member_credentials (
+    account_name   TEXT NOT NULL REFERENCES narthex_accounts(name) ON DELETE CASCADE,
+    subject        TEXT NOT NULL,
+    incarnation_id TEXT NOT NULL,
+    access_token   TEXT NOT NULL DEFAULT '',
+    refresh_token  TEXT NOT NULL DEFAULT '',
+    bearer_token   TEXT NOT NULL DEFAULT '',
+    updated_at     TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (account_name, subject)
+);`
+
+// Additional, owner-private accounts never replace legacy MCP credentials.
+// The payload (including the display label and token) is encrypted by s.enc.
+const linkedAccountsSchema = `
+-- Independent website accounts have no MCP foreign key. Separate additive tables
+-- keep their profiles out of older Engines' connection-bound cleanup paths.
+CREATE TABLE IF NOT EXISTS narthex_website_accounts (
+    id TEXT PRIMARY KEY,
+    owner_subject TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS narthex_website_accounts_owner_idx ON narthex_website_accounts(owner_subject);
+-- Standalone token and OAuth accounts have no MCP foreign key either. They get
+-- their own table because a narthex_website_accounts row implies a browser
+-- profile; older Engines never read this table.
+CREATE TABLE IF NOT EXISTS narthex_integration_accounts (
+    id TEXT PRIMARY KEY,
+    integration_id TEXT NOT NULL,
+    owner_subject TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS narthex_integration_accounts_owner_idx ON narthex_integration_accounts(owner_subject);
+CREATE TABLE IF NOT EXISTS narthex_website_sign_ins (id TEXT PRIMARY KEY, owner_subject TEXT NOT NULL, revision BIGINT NOT NULL, state TEXT NOT NULL, payload TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS narthex_website_sign_ins_owner_idx ON narthex_website_sign_ins(owner_subject);
+
+CREATE TABLE IF NOT EXISTS narthex_browser_runs (id TEXT PRIMARY KEY, revision BIGINT NOT NULL, payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS narthex_browser_sign_ins (id TEXT PRIMARY KEY, owner_subject TEXT NOT NULL, revision BIGINT NOT NULL, state TEXT NOT NULL, payload TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS narthex_browser_sign_ins_owner_idx ON narthex_browser_sign_ins(owner_subject);
+CREATE TABLE IF NOT EXISTS narthex_linked_oauth_flows (
+ state_hash TEXT PRIMARY KEY, owner_subject TEXT NOT NULL, payload TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS narthex_linked_oauth_flows_subject_idx ON narthex_linked_oauth_flows(owner_subject);
+CREATE INDEX IF NOT EXISTS narthex_linked_oauth_flows_expiry_idx ON narthex_linked_oauth_flows(expires_at);
+CREATE TABLE IF NOT EXISTS narthex_linked_accounts (
+    id TEXT PRIMARY KEY,
+    connection_name TEXT NOT NULL REFERENCES narthex_accounts(name) ON DELETE CASCADE,
+    incarnation_id TEXT NOT NULL,
+    owner_subject TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS narthex_linked_accounts_owner_idx ON narthex_linked_accounts(owner_subject);
+CREATE INDEX IF NOT EXISTS narthex_linked_accounts_connection_idx ON narthex_linked_accounts(connection_name,incarnation_id);
+`
+
 // Connection namespaces deliberately use a separate table family from the
 // legacy narthex_namespaces + narthex_namespace_accounts endpoint-bundle
 // tables. The former own credentials; the latter expose shared MCP endpoints.
@@ -608,8 +224,14 @@ CREATE INDEX IF NOT EXISTS narthex_accounts_connection_namespace_idx
     ON narthex_accounts (connection_namespace_id);
 CREATE INDEX IF NOT EXISTS narthex_connection_namespaces_slug_idx
     ON narthex_connection_namespaces (slug);
+ALTER TABLE narthex_connection_namespaces ADD COLUMN IF NOT EXISTS owner_subject TEXT NOT NULL DEFAULT '';
 ALTER TABLE narthex_connection_namespaces ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
 ALTER TABLE narthex_connection_namespaces ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();`
+
+// knowledgeSchema stores encrypted, versioned source projections.
+const knowledgeSchema = `
+CREATE TABLE IF NOT EXISTS synaxis_knowledge_documents (source text NOT NULL, id text NOT NULL, version bigint NOT NULL CHECK(version>0), digest text NOT NULL, payload text NOT NULL, PRIMARY KEY(source,id));
+`
 
 // librarySchema is intentionally independent of the legacy narthex_skills
 // tables. It is idempotent DDL so an Engine can be restarted onto an existing
@@ -771,6 +393,15 @@ CREATE TABLE IF NOT EXISTS narthex_library_skill_bindings (
     CONSTRAINT narthex_library_skill_bindings_mode_check CHECK (mode IN ('pin','track')),
     CONSTRAINT narthex_library_skill_bindings_scope_check CHECK (scope_kind IN ('workspace','namespace','folder','repository','project','agent_surface'))
 );
+ALTER TABLE narthex_library_skill_bindings ADD COLUMN IF NOT EXISTS shared_grant_id TEXT NOT NULL DEFAULT '';
+-- The grant payload includes opaque recipient identities and is encrypted.
+CREATE TABLE IF NOT EXISTS narthex_library_skill_grants (
+ id TEXT PRIMARY KEY,
+ skill_id TEXT NOT NULL REFERENCES narthex_library_skills(id) ON DELETE CASCADE,
+ payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS narthex_library_skill_grants_skill_idx ON narthex_library_skill_grants(skill_id);
+
 CREATE INDEX IF NOT EXISTS narthex_library_skill_bindings_skill_idx ON narthex_library_skill_bindings (skill_id, priority DESC);
 
 -- A monotonic mutation marker makes temporary MCP-client authoring authority
@@ -916,6 +547,16 @@ CREATE TABLE IF NOT EXISTS narthex_library_artifact_media_blobs (
                (mime_type <> 'image/svg+xml' AND delivery_mode='inline'))
 );
 
+CREATE TABLE IF NOT EXISTS narthex_library_collaborations (
+ artifact_id TEXT PRIMARY KEY REFERENCES narthex_library_artifacts(id) ON DELETE CASCADE,
+ state TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS narthex_library_collaboration_principals (
+ artifact_id TEXT NOT NULL REFERENCES narthex_library_artifacts(id) ON DELETE CASCADE,
+ principal_hash TEXT NOT NULL,
+ PRIMARY KEY (artifact_id, principal_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_library_collaboration_principals ON narthex_library_collaboration_principals(principal_hash);
 CREATE TABLE IF NOT EXISTS narthex_library_artifact_grants (
     id                      TEXT PRIMARY KEY,
     artifact_id             TEXT NOT NULL REFERENCES narthex_library_artifacts(id) ON DELETE RESTRICT,
@@ -1117,6 +758,7 @@ CREATE INDEX IF NOT EXISTS narthex_library_mcp_client_skill_authoring_audit_even
 // artifact body and reviewer identity remain encrypted in their existing
 // columns.
 const libraryMigrate = `
+ALTER TABLE narthex_library_skills ADD COLUMN IF NOT EXISTS private BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE narthex_library_artifact_versions
     ADD COLUMN IF NOT EXISTS publication_claimed_at TIMESTAMPTZ;
 ALTER TABLE narthex_library_artifact_versions
@@ -1188,6 +830,15 @@ ALTER TABLE narthex_library_artifacts
 ALTER TABLE narthex_library_artifacts
     ADD COLUMN IF NOT EXISTS agent_surface_id TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS narthex_library_artifacts_surface_created_idx ON narthex_library_artifacts (agent_surface_id, created_at DESC, id DESC) WHERE agent_surface_id <> '';
+ALTER TABLE narthex_library_artifacts ADD COLUMN IF NOT EXISTS content_kind TEXT NOT NULL DEFAULT '';
+ALTER TABLE narthex_library_artifacts ADD COLUMN IF NOT EXISTS linked_artifacts JSONB NOT NULL DEFAULT '[]'::jsonb;
+CREATE TABLE IF NOT EXISTS narthex_library_chat_saves (
+ source_artifact_id TEXT NOT NULL REFERENCES narthex_library_artifacts(id) ON DELETE RESTRICT,
+ source_version_id TEXT NOT NULL REFERENCES narthex_library_artifact_versions(id) ON DELETE RESTRICT,
+ artifact_id TEXT NOT NULL REFERENCES narthex_library_artifacts(id) ON DELETE RESTRICT,
+ artifact_version_id TEXT NOT NULL REFERENCES narthex_library_artifact_versions(id) ON DELETE RESTRICT,
+ PRIMARY KEY (source_artifact_id,source_version_id)
+);
 -- The artifact version format, media size, and lease kind checks are
 -- re-added, rollback-safely, by engineReappliedChecks (THE RULE below). This
 -- block only adds a missing constraint, once, guarded by its name alone.
@@ -1449,7 +1100,7 @@ func isCheckViolation(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "23514"
 }
 
-const accountCols = `name,label,workspace,url,auth_mode,connection_namespace_id,connection_scope,owner_subject,revision,incarnation_id,client_id,client_secret,access_token,refresh_token,token_endpoint,resource,scope,bearer_token,disabled_tools,tool_overrides,read_only`
+const accountCols = `name,label,workspace,url,auth_mode,connection_namespace_id,connection_scope,owner_subject,revision,incarnation_id,client_id,client_secret,access_token,refresh_token,token_endpoint,resource,scope,bearer_token,disabled_tools,tool_overrides,read_only,member_credentials,caller_delegated`
 
 const engineSchemaBootstrapLock = "narthex-engine-schema-bootstrap:v1"
 
@@ -1502,15 +1153,27 @@ func NewPgStore(ctx context.Context, dsn string) (*PgStore, error) {
 		closePool()
 		return nil, fmt.Errorf("migrate accounts schema: %w", err)
 	}
+	if _, err := pool.Exec(ctx, memberCredentialsSchema); err != nil {
+		closePool()
+		return nil, fmt.Errorf("ensure member credentials schema: %w", err)
+	}
+	if _, err := pool.Exec(ctx, linkedAccountsSchema); err != nil {
+		closePool()
+		return nil, fmt.Errorf("ensure linked accounts schema: %w", err)
+	}
 	if _, err := pool.Exec(ctx, connectionNamespacesSchema); err != nil {
 		closePool()
 		return nil, fmt.Errorf("ensure connection namespaces schema: %w", err)
+	}
+	if _, err := pool.Exec(ctx, connectionGrantsSchema); err != nil {
+		closePool()
+		return nil, fmt.Errorf("ensure connection grants schema: %w", err)
 	}
 	if _, err := pool.Exec(ctx, mcpClientsSchema); err != nil {
 		closePool()
 		return nil, fmt.Errorf("ensure MCP client registry schema: %w", err)
 	}
-	store := &PgStore{pool: pool}
+	store := &PgStore{pool: pool, bootID: newApprovalID()}
 	if err := store.backfillConnectionNamespaces(ctx); err != nil {
 		closePool()
 		return nil, fmt.Errorf("backfill connection namespaces: %w", err)
@@ -1555,6 +1218,18 @@ func NewPgStore(ctx context.Context, dsn string) (*PgStore, error) {
 		closePool()
 		return nil, fmt.Errorf("migrate pending_calls schema: %w", err)
 	}
+	if _, err := pool.Exec(ctx, privatePendingSchema); err != nil {
+		closePool()
+		return nil, fmt.Errorf("ensure private pending calls schema: %w", err)
+	}
+	if _, err := pool.Exec(ctx, approvalAllowancesSchema); err != nil {
+		closePool()
+		return nil, fmt.Errorf("ensure approval allowances schema: %w", err)
+	}
+	if _, err := pool.Exec(ctx, pendingToolHintsMigrate); err != nil {
+		closePool()
+		return nil, fmt.Errorf("migrate pending call tool hints: %w", err)
+	}
 	if _, err := pool.Exec(ctx, usageSchema); err != nil {
 		closePool()
 		return nil, fmt.Errorf("ensure usage schema: %w", err)
@@ -1567,7 +1242,7 @@ func NewPgStore(ctx context.Context, dsn string) (*PgStore, error) {
 		closePool()
 		return nil, fmt.Errorf("ensure skills schema: %w", err)
 	}
-	if _, err := pool.Exec(ctx, librarySchema); err != nil {
+	if _, err := pool.Exec(ctx, knowledgeSchema+librarySchema); err != nil {
 		closePool()
 		return nil, fmt.Errorf("ensure library schema: %w", err)
 	}
@@ -1583,6 +1258,10 @@ func NewPgStore(ctx context.Context, dsn string) (*PgStore, error) {
 		closePool()
 		return nil, fmt.Errorf("backfill library artifact surface projections: %w", err)
 	}
+	if _, err := pool.Exec(ctx, probeHistorySchema); err != nil {
+		closePool()
+		return nil, fmt.Errorf("ensure probe history schema: %w", err)
+	}
 	if _, err := pool.Exec(ctx, libraryRunCorrelationsSchema); err != nil {
 		closePool()
 		return nil, fmt.Errorf("ensure library run correlations schema: %w", err)
@@ -1590,6 +1269,14 @@ func NewPgStore(ctx context.Context, dsn string) (*PgStore, error) {
 	if _, err := pool.Exec(ctx, controlIdempotencySchema); err != nil {
 		closePool()
 		return nil, fmt.Errorf("ensure control idempotency schema: %w", err)
+	}
+	if _, err := pool.Exec(ctx, libraryArtifactTombstonesSchema); err != nil {
+		closePool()
+		return nil, fmt.Errorf("ensure library artifact tombstones schema: %w", err)
+	}
+	if err := store.ensureInstanceCoordinationSchema(ctx); err != nil {
+		closePool()
+		return nil, fmt.Errorf("ensure instance coordination schema: %w", err)
 	}
 	store.audit = newAuditWriter(store.persistAuditCall, defaultAuditWriterConfig())
 	return store, nil
@@ -1720,10 +1407,10 @@ func insertConnectionNamespaceTx(ctx context.Context, tx pgx.Tx, ns ConnectionNa
 		}
 		var inserted string
 		err := tx.QueryRow(ctx, `
-			INSERT INTO narthex_connection_namespaces (id,slug,label,revision,created_by,created_at,updated_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7)
+			INSERT INTO narthex_connection_namespaces (id,slug,label,revision,created_by,created_at,updated_at,owner_subject)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 			ON CONFLICT DO NOTHING
-			RETURNING id`, ns.ID, ns.Slug, ns.Label, ns.Revision, ns.CreatedBy, ns.CreatedAt, ns.UpdatedAt).Scan(&inserted)
+			RETURNING id`, ns.ID, ns.Slug, ns.Label, ns.Revision, ns.CreatedBy, ns.CreatedAt, ns.UpdatedAt, ns.OwnerSubject).Scan(&inserted)
 		if err == nil {
 			for _, grant := range ns.ManagerGrants {
 				if _, err := tx.Exec(ctx, `
@@ -1751,9 +1438,9 @@ VALUES ($1,$2)`, ns.ID, grant.Subject); err != nil {
 func loadConnectionNamespaceByIDTx(ctx context.Context, tx pgx.Tx, id string) (ConnectionNamespace, error) {
 	var ns ConnectionNamespace
 	err := tx.QueryRow(ctx, `
-	SELECT id,slug,label,revision,created_by,created_at,updated_at
+	SELECT id,slug,label,revision,created_by,created_at,updated_at,owner_subject
 FROM narthex_connection_namespaces
-WHERE id=$1`, id).Scan(&ns.ID, &ns.Slug, &ns.Label, &ns.Revision, &ns.CreatedBy, &ns.CreatedAt, &ns.UpdatedAt)
+WHERE id=$1`, id).Scan(&ns.ID, &ns.Slug, &ns.Label, &ns.Revision, &ns.CreatedBy, &ns.CreatedAt, &ns.UpdatedAt, &ns.OwnerSubject)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ConnectionNamespace{}, ErrConnectionNamespaceNotFound
 	}
@@ -1767,6 +1454,9 @@ func (s *PgStore) ensureAccountConnectionNamespaceTx(ctx context.Context, tx pgx
 	if a.ConnectionNamespaceID != "" {
 		ns, err := loadConnectionNamespaceByIDTx(ctx, tx, a.ConnectionNamespaceID)
 		if err != nil {
+			return err
+		}
+		if err := validatePersonalNamespaceAccount(ns, *a); err != nil {
 			return err
 		}
 		if strings.TrimSpace(a.Group) == "" {
@@ -1783,7 +1473,7 @@ func (s *PgStore) ensureAccountConnectionNamespaceTx(ctx context.Context, tx pgx
 		var existing string
 		err := tx.QueryRow(ctx, `
 SELECT id FROM narthex_connection_namespaces
-WHERE lower(label)=lower($1)
+WHERE lower(label)=lower($1) AND owner_subject=''
 ORDER BY id
 LIMIT 1`, label).Scan(&existing)
 		if err == nil {
@@ -1850,6 +1540,48 @@ func (s *PgStore) CurrentTokenGeneration(ctx context.Context) (string, error) {
 		return "", errors.New("load current token generation: stored generation is empty")
 	}
 	return generation, nil
+}
+
+// Health alerts share the generic engine-state key/value table: one
+// healthAlertKeyPrefix+account row per account with an outstanding alert.
+const healthAlertKeyPrefix = "health_alert:"
+
+var _ HealthAlertStore = (*PgStore)(nil)
+
+func (s *PgStore) HealthAlerts(ctx context.Context) (map[string]string, error) {
+	rows, err := s.pool.Query(ctx, `SELECT key, value FROM narthex_engine_state WHERE starts_with(key, $1)`, healthAlertKeyPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("load health alerts: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var key, status string
+		if err := rows.Scan(&key, &status); err != nil {
+			return nil, fmt.Errorf("load health alerts: %w", err)
+		}
+		out[strings.TrimPrefix(key, healthAlertKeyPrefix)] = status
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("load health alerts: %w", err)
+	}
+	return out, nil
+}
+
+func (s *PgStore) SetHealthAlert(ctx context.Context, account, status string) error {
+	var err error
+	if status == "" {
+		_, err = s.pool.Exec(ctx, `DELETE FROM narthex_engine_state WHERE key=$1`, healthAlertKeyPrefix+account)
+	} else {
+		_, err = s.pool.Exec(ctx, `
+INSERT INTO narthex_engine_state (key,value)
+VALUES ($1,$2)
+ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`, healthAlertKeyPrefix+account, status)
+	}
+	if err != nil {
+		return fmt.Errorf("persist health alert: %w", err)
+	}
+	return nil
 }
 
 // RotateTokenGeneration uses compare-and-swap so a stale Engine instance can
@@ -1922,280 +1654,6 @@ CREATE TABLE IF NOT EXISTS narthex_namespace_accounts (
 CREATE INDEX IF NOT EXISTS narthex_namespace_accounts_account_idx
     ON narthex_namespace_accounts (account_name);`
 
-const pendingSchema = `
-CREATE TABLE IF NOT EXISTS pending_calls (
-    id                      TEXT PRIMARY KEY,
-    ts                      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    connector               TEXT NOT NULL DEFAULT '',
-    account                 TEXT NOT NULL DEFAULT '',
-    account_incarnation_id  TEXT NOT NULL DEFAULT '',
-    account_revision        BIGINT NOT NULL DEFAULT 0,
-    connection_namespace_id TEXT NOT NULL DEFAULT '',
-    tool                    TEXT NOT NULL DEFAULT '',
-    args                    TEXT NOT NULL DEFAULT '{}',
-    status                  TEXT NOT NULL DEFAULT 'pending',
-    expires_at              TIMESTAMPTZ NOT NULL DEFAULT (now() + interval '3 minutes'),
-    decided_at              TIMESTAMPTZ,
-    decided_by              TEXT NOT NULL DEFAULT '',
-    decision_note           TEXT NOT NULL DEFAULT '',
-    kind                    TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS pending_calls_ts_idx ON pending_calls (ts DESC);`
-
-// idempotent migration for tables created when args was JSONB: the column
-// becomes TEXT so it can hold the enc:-prefixed ciphertext (legacy plaintext
-// JSON rows keep working — s.dec passes un-prefixed values through).
-const pendingMigrate = `
-ALTER TABLE pending_calls ALTER COLUMN args DROP DEFAULT;
-ALTER TABLE pending_calls ALTER COLUMN args TYPE TEXT USING args::text;
-ALTER TABLE pending_calls ALTER COLUMN args SET DEFAULT '{}';
-ALTER TABLE pending_calls ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
-ALTER TABLE pending_calls ADD COLUMN IF NOT EXISTS decided_by TEXT NOT NULL DEFAULT '';
-ALTER TABLE pending_calls ADD COLUMN IF NOT EXISTS decision_note TEXT NOT NULL DEFAULT '';
-ALTER TABLE pending_calls ADD COLUMN IF NOT EXISTS account_incarnation_id TEXT NOT NULL DEFAULT '';
-ALTER TABLE pending_calls ADD COLUMN IF NOT EXISTS account_revision BIGINT NOT NULL DEFAULT 0;
-ALTER TABLE pending_calls ADD COLUMN IF NOT EXISTS connection_namespace_id TEXT NOT NULL DEFAULT '';
-ALTER TABLE pending_calls ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT '';
-UPDATE pending_calls
-SET expires_at = ts + interval '3 minutes'
-WHERE expires_at IS NULL;
-ALTER TABLE pending_calls ALTER COLUMN expires_at SET DEFAULT (now() + interval '3 minutes');
-ALTER TABLE pending_calls ALTER COLUMN expires_at SET NOT NULL;
-CREATE INDEX IF NOT EXISTS pending_calls_pending_expiry_idx
-    ON pending_calls (expires_at) WHERE status = 'pending';`
-
-const callsSchema = `
-CREATE TABLE IF NOT EXISTS tool_calls (
-    id        BIGSERIAL PRIMARY KEY,
-    ts        TIMESTAMPTZ NOT NULL DEFAULT now(),
-    account   TEXT NOT NULL,
-    tool      TEXT NOT NULL,
-    ok        BOOLEAN NOT NULL,
-    ms        BIGINT NOT NULL,
-    error     TEXT NOT NULL DEFAULT '',
-    connector TEXT NOT NULL DEFAULT '',
-    endpoint_kind TEXT NOT NULL DEFAULT '',
-    endpoint_generation TEXT NOT NULL DEFAULT '',
-    decision  TEXT NOT NULL DEFAULT '',
-    args      TEXT NOT NULL DEFAULT '',
-    result    TEXT NOT NULL DEFAULT '',
-    guard     TEXT NOT NULL DEFAULT '',
-    triage    TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS tool_calls_ts_idx ON tool_calls (ts DESC);`
-
-// idempotent migrations for tables created before the flight-recorder /
-// guardrail columns.
-const callsMigrate = `
-ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS connector TEXT NOT NULL DEFAULT '';
-ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS endpoint_kind TEXT NOT NULL DEFAULT '';
-ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS endpoint_generation TEXT NOT NULL DEFAULT '';
-ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS decision TEXT NOT NULL DEFAULT '';
-ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS args TEXT NOT NULL DEFAULT '';
-ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS result TEXT NOT NULL DEFAULT '';
-ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS guard TEXT NOT NULL DEFAULT '';
-ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS triage TEXT NOT NULL DEFAULT '';`
-
-// LogCall is non-blocking: a tool call must never fail or wait on audit
-// persistence. The bounded writer makes any overload explicit through its
-// stats/logs rather than creating one goroutine per governed call. Args/Result
-// are clamped and encrypted by the worker at rest (nil cipher = plaintext,
-// same as token columns).
-func (s *PgStore) LogCall(rec CallRecord) {
-	if s == nil || s.audit == nil {
-		return
-	}
-	s.audit.enqueue(rec)
-}
-
-// encryptAuditFields clamps and encrypts the at-rest-sensitive audit columns.
-// The error text joins args/result behind the cipher: upstream errors can
-// embed URLs with query tokens or echoed input, and incident review reads
-// exactly these rows. Legacy plaintext rows predate encryption and keep
-// reading through s.dec's passthrough.
-func (s *PgStore) encryptAuditFields(rec CallRecord) (args, result, auditErr string, err error) {
-	if args, err = s.enc(clampPayload(rec.Args, maxPayloadBytes)); err != nil {
-		return "", "", "", fmt.Errorf("encrypt audit arguments: %w", err)
-	}
-	if result, err = s.enc(clampPayload(rec.Result, maxPayloadBytes)); err != nil {
-		return "", "", "", fmt.Errorf("encrypt audit result: %w", err)
-	}
-	if auditErr, err = s.enc(clampErr(rec.Error)); err != nil {
-		return "", "", "", fmt.Errorf("encrypt audit error: %w", err)
-	}
-	return args, result, auditErr, nil
-}
-
-func (s *PgStore) persistAuditCall(ctx context.Context, rec CallRecord) error {
-	args, result, auditErr, err := s.encryptAuditFields(rec)
-	if err != nil {
-		return err
-	}
-	if s == nil || s.pool == nil {
-		return errors.New("Postgres audit pool is unavailable")
-	}
-	if _, err := s.pool.Exec(ctx, `INSERT INTO tool_calls (
-    ts,account,tool,ok,ms,error,connector,endpoint_kind,endpoint_generation,decision,args,result,guard
-)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-		rec.TS, rec.Account, rec.Tool, rec.OK, rec.Ms, auditErr,
-		rec.Connector, rec.EndpointKind, rec.EndpointGeneration, rec.Decision,
-		args, result,
-		rec.Guard); err != nil {
-		return fmt.Errorf("insert audit record: %w", err)
-	}
-	return nil
-}
-
-// AuditPersistenceStats returns bounded-writer health without exposing audit
-// payloads. It is deliberately a concrete-store diagnostic rather than part
-// of AuditSink so existing file-backed development stores remain unchanged.
-func (s *PgStore) AuditPersistenceStats() AuditPersistenceStats {
-	if s == nil {
-		return AuditPersistenceStats{}
-	}
-	return s.audit.stats()
-}
-
-// undecryptableAuditErrorPlaceholder replaces an audit error field that fails
-// to decrypt (wrong/rotated key, corrupt ciphertext). Only the error column is
-// ever ciphertext here — successful calls store error="" and never touch the
-// cipher — so a decrypt failure disproportionately affects FAILED-call rows,
-// exactly what an incident investigator needs most. The row's other fields
-// never needed decryption and stay trustworthy, so RecentCalls keeps the row
-// (like PgStore.Accounts omits only the one unreadable field/record, not the
-// whole list) instead of hiding it.
-const undecryptableAuditErrorPlaceholder = "[undecryptable]"
-
-// RecentCalls is summary-only: Args/Result are never selected, so the 100-row
-// list response stays payload-free (and no decryption work happens per row).
-// Guard IS selected — it's tiny and the Activity UI chips on it. The id
-// tie-break matches RecentCallsBefore's ORDER BY exactly: without it, rows
-// sharing one exact ts could sort differently between this query (which
-// always produces the first /api/logs page) and RecentCallsBefore (which
-// produces every page after it), duplicating some rows across the two pages
-// and permanently losing others at the boundary.
-func (s *PgStore) RecentCalls(ctx context.Context, limit int) ([]CallRecord, error) {
-	rows, err := s.pool.Query(ctx, `
-SELECT id,ts,account,tool,ok,ms,error,connector,endpoint_kind,endpoint_generation,decision,guard,triage
-FROM tool_calls ORDER BY ts DESC, id DESC LIMIT $1`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []CallRecord
-	for rows.Next() {
-		var c CallRecord
-		if err := rows.Scan(
-			&c.ID, &c.TS, &c.Account, &c.Tool, &c.OK, &c.Ms, &c.Error,
-			&c.Connector, &c.EndpointKind, &c.EndpointGeneration,
-			&c.Decision, &c.Guard, &c.Triage,
-		); err != nil {
-			continue
-		}
-		// Legacy rows hold plaintext errors; s.dec passes them through. A
-		// decrypt failure must not drop the whole row (see
-		// undecryptableAuditErrorPlaceholder) — omit just the unreadable field,
-		// log the row ID only (never decrypted/attempted-decrypt content), and
-		// keep the rest of the row intact.
-		auditErr, err := s.dec(c.Error)
-		if err != nil {
-			log.Printf("engine: omit unreadable audit error for call %d: %v", c.ID, err)
-			auditErr = undecryptableAuditErrorPlaceholder
-		}
-		c.Error = auditErr
-		out = append(out, c)
-	}
-	return out, nil
-}
-
-// RecentCallsBefore pages backward from a keyset cursor for the Activity
-// "Load older" control — RecentCalls alone hard-caps at the newest `limit`
-// rows. Same summary-only contract as RecentCalls: Args/Result are never
-// selected, Guard IS selected (it's tiny, and the Activity UI chips on it).
-func (s *PgStore) RecentCallsBefore(ctx context.Context, beforeTS time.Time, beforeID int64, limit int) ([]CallRecord, error) {
-	rows, err := s.pool.Query(ctx, `
-SELECT id,ts,account,tool,ok,ms,error,connector,endpoint_kind,endpoint_generation,decision,guard,triage
-FROM tool_calls WHERE (ts, id) < ($2, $3) ORDER BY ts DESC, id DESC LIMIT $1`, limit, beforeTS, beforeID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []CallRecord
-	for rows.Next() {
-		var c CallRecord
-		if err := rows.Scan(
-			&c.ID, &c.TS, &c.Account, &c.Tool, &c.OK, &c.Ms, &c.Error,
-			&c.Connector, &c.EndpointKind, &c.EndpointGeneration,
-			&c.Decision, &c.Guard, &c.Triage,
-		); err == nil {
-			out = append(out, c)
-		}
-	}
-	return out, nil
-}
-
-// CallDetail returns one full record including decrypted payloads.
-func (s *PgStore) CallDetail(ctx context.Context, id int64) (CallRecord, bool, error) {
-	var c CallRecord
-	err := s.pool.QueryRow(ctx, `
-SELECT id,ts,account,tool,ok,ms,error,connector,endpoint_kind,endpoint_generation,decision,args,result,guard,triage
-FROM tool_calls WHERE id=$1`, id).Scan(
-		&c.ID, &c.TS, &c.Account, &c.Tool, &c.OK, &c.Ms, &c.Error,
-		&c.Connector, &c.EndpointKind, &c.EndpointGeneration,
-		&c.Decision, &c.Args, &c.Result, &c.Guard, &c.Triage,
-	)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return CallRecord{}, false, nil
-	}
-	if err != nil {
-		return CallRecord{}, false, err
-	}
-	args, err := s.dec(c.Args)
-	if err != nil {
-		return CallRecord{}, false, fmt.Errorf("decrypt call %d arguments: %w", id, err)
-	}
-	result, err := s.dec(c.Result)
-	if err != nil {
-		return CallRecord{}, false, fmt.Errorf("decrypt call %d result: %w", id, err)
-	}
-	auditErr, err := s.dec(c.Error)
-	if err != nil {
-		return CallRecord{}, false, fmt.Errorf("decrypt call %d error: %w", id, err)
-	}
-	c.Args, c.Result, c.Error = args, result, auditErr
-	return c, true, nil
-}
-
-func (s *PgStore) SetCallTriage(ctx context.Context, id int64, triage string) error {
-	tag, err := s.pool.Exec(ctx, `UPDATE tool_calls SET triage=$2 WHERE id=$1`, id, triage)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("call %d not found", id)
-	}
-	return nil
-}
-
-// PurgeCalls deletes audit rows older than the cutoff (retention). Cheap via
-// tool_calls_ts_idx / pending_calls_ts_idx. Decided approval rows age out
-// under the same window — they carry recorded args too; still-pending rows
-// are kept (they expire via ExpireOrphanedPending, then age out).
-func (s *PgStore) PurgeCalls(ctx context.Context, olderThan time.Duration) (int64, error) {
-	secs := int64(olderThan.Seconds())
-	tag, err := s.pool.Exec(ctx, `DELETE FROM tool_calls WHERE ts < now() - ($1::bigint * interval '1 second')`, secs)
-	if err != nil {
-		return 0, err
-	}
-	n := tag.RowsAffected()
-	tag, err = s.pool.Exec(ctx, `DELETE FROM pending_calls WHERE status <> 'pending' AND ts < now() - ($1::bigint * interval '1 second')`, secs)
-	if err != nil {
-		return n, err
-	}
-	return n + tag.RowsAffected(), nil
-}
-
 // Shutdown drains the bounded audit queue before closing the database pool.
 // It matches the optional Engine dependency hook, so graceful process
 // shutdown does not drop rows simply because the HTTP listener stopped first.
@@ -2263,7 +1721,7 @@ func (s *PgStore) scanAccount(row accountScanner) (Account, error) {
 		&a.IncarnationID,
 		&a.ClientID, &a.ClientSecret, &a.AccessToken, &a.RefreshToken,
 		&a.TokenEndpoint, &a.Resource, &a.Scope, &a.BearerToken,
-		&a.DisabledTools, &overrides, &a.ReadOnly,
+		&a.DisabledTools, &overrides, &a.ReadOnly, &a.MemberCredentials, &a.CallerDelegated,
 	)
 	if err != nil {
 		return Account{}, err
@@ -2287,10 +1745,20 @@ func (s *PgStore) scanAccount(row accountScanner) (Account, error) {
 }
 
 func (s *PgStore) Accounts() []Account {
-	rows, err := s.pool.Query(context.Background(), `SELECT `+accountCols+` FROM narthex_accounts ORDER BY name`)
+	out, err := s.ListAccounts(context.Background())
 	if err != nil {
 		log.Printf("engine: list accounts failed: %v", err)
-		return nil
+	}
+	return out
+}
+
+// ListAccounts is Accounts with the read failure reported. A row that cannot
+// be decrypted is still omitted (and logged): that is a persistent property of
+// the row, not a failed read.
+func (s *PgStore) ListAccounts(ctx context.Context) ([]Account, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+accountCols+` FROM narthex_accounts ORDER BY name`)
+	if err != nil {
+		return nil, err
 	}
 	defer rows.Close()
 	var out []Account
@@ -2305,10 +1773,7 @@ func (s *PgStore) Accounts() []Account {
 		}
 		out = append(out, a)
 	}
-	if err := rows.Err(); err != nil {
-		log.Printf("engine: iterate accounts failed: %v", err)
-	}
-	return out
+	return out, rows.Err()
 }
 
 func (s *PgStore) Token(name string) string {
@@ -2456,12 +1921,12 @@ func (s *PgStore) Create(ctx context.Context, a Account) error {
 	}
 	tag, err := tx.Exec(ctx, `
 INSERT INTO narthex_accounts (`+accountCols+`)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
 ON CONFLICT (name) DO NOTHING`,
 		a.Name, a.Label, a.Group, a.URL, a.AuthMode,
 		a.ConnectionNamespaceID, a.ConnectionScope, a.OwnerSubject, a.Revision,
 		a.IncarnationID, a.ClientID, clientSecret, accessToken, refreshToken,
-		a.TokenEndpoint, a.Resource, a.Scope, bearerToken, a.DisabledTools, ob, a.ReadOnly)
+		a.TokenEndpoint, a.Resource, a.Scope, bearerToken, a.DisabledTools, ob, a.ReadOnly, a.MemberCredentials, a.CallerDelegated)
 	if err != nil {
 		return err
 	}
@@ -2505,6 +1970,9 @@ func (s *PgStore) Upsert(ctx context.Context, a Account) error {
 		}
 	} else if !errors.Is(readErr, pgx.ErrNoRows) {
 		return readErr
+	}
+	if err := callerDelegatedUpsertProblem(previous, a); err != nil {
+		return err
 	}
 	if previous == nil {
 		a.IncarnationID = newAccountIncarnationID()
@@ -2552,7 +2020,7 @@ func (s *PgStore) Upsert(ctx context.Context, a Account) error {
 	}
 	_, err = tx.Exec(ctx, `
 INSERT INTO narthex_accounts (`+accountCols+`)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
 ON CONFLICT (name) DO UPDATE SET
   label=$2, workspace=$3, url=$4, auth_mode=$5,
   connection_namespace_id=$6, connection_scope=$7, owner_subject=$8, revision=$9,
@@ -2562,11 +2030,11 @@ ON CONFLICT (name) DO UPDATE SET
 	END,
   client_id=$11, client_secret=$12, access_token=$13, refresh_token=$14,
   token_endpoint=$15, resource=$16, scope=$17, bearer_token=$18,
-  disabled_tools=$19, tool_overrides=$20, read_only=$21`,
+  disabled_tools=$19, tool_overrides=$20, read_only=$21, member_credentials=$22, caller_delegated=$23`,
 		a.Name, a.Label, a.Group, a.URL, a.AuthMode,
 		a.ConnectionNamespaceID, a.ConnectionScope, a.OwnerSubject, a.Revision,
 		a.IncarnationID, a.ClientID, clientSecret, accessToken, refreshToken,
-		a.TokenEndpoint, a.Resource, a.Scope, bearerToken, a.DisabledTools, ob, a.ReadOnly)
+		a.TokenEndpoint, a.Resource, a.Scope, bearerToken, a.DisabledTools, ob, a.ReadOnly, a.MemberCredentials, a.CallerDelegated)
 	if err != nil {
 		return err
 	}
@@ -2755,6 +2223,10 @@ func (s *PgStore) UpdateAccountPolicy(ctx context.Context, name string, precondi
 		current.ReadOnly = *mutation.ReadOnly
 		changed = true
 	}
+	if mutation.MemberCredentials != nil && current.MemberCredentials != *mutation.MemberCredentials {
+		current.MemberCredentials = *mutation.MemberCredentials
+		changed = true
+	}
 	if !changed {
 		if err := tx.Commit(ctx); err != nil {
 			return Account{}, err
@@ -2773,7 +2245,7 @@ func (s *PgStore) UpdateAccountPolicy(ctx context.Context, name string, precondi
 	current.Revision++
 	updated, err := s.scanAccount(tx.QueryRow(ctx, `
 UPDATE narthex_accounts
-SET label=$2,disabled_tools=$3,tool_overrides=$4,read_only=$5,revision=$6
+SET label=$2,disabled_tools=$3,tool_overrides=$4,read_only=$5,revision=$6,member_credentials=$12
 WHERE name=$1
   AND incarnation_id=$7
   AND revision=$8
@@ -2783,9 +2255,70 @@ WHERE name=$1
 RETURNING `+accountCols,
 		current.Name, current.Label, current.DisabledTools, overrides, current.ReadOnly, current.Revision,
 		precondition.IncarnationID, beforeRevision, precondition.ConnectionNamespaceID,
-		precondition.ConnectionScope, precondition.OwnerSubject))
+		precondition.ConnectionScope, precondition.OwnerSubject, current.MemberCredentials))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Account{}, ErrAccountPolicyPrecondition
+	}
+	if err != nil {
+		return Account{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Account{}, err
+	}
+	return updated, nil
+}
+
+var _ accountConnectionUpdater = (*PgStore)(nil)
+
+// UpdateAccountConnection is the revision-fenced edit behind
+// PATCH /control/v1/connections/{name}: label, upstream URL and the
+// caller-delegated client configuration. The client secret is encrypted like
+// every other account credential; a changed row advances revision.
+func (s *PgStore) UpdateAccountConnection(ctx context.Context, name, expectedIncarnationID string, expectedRevision int64, update accountConnectionUpdate) (Account, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Account{}, err
+	}
+	defer tx.Rollback(ctx)
+	current, err := s.scanAccount(tx.QueryRow(ctx, `SELECT `+accountCols+` FROM narthex_accounts WHERE name=$1 FOR UPDATE`, name))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Account{}, ErrAccountNotFound
+	}
+	if err != nil {
+		return Account{}, err
+	}
+	if expectedIncarnationID == "" || current.IncarnationID != expectedIncarnationID {
+		return Account{}, ErrAccountIncarnation
+	}
+	if expectedRevision < 1 || current.Revision != expectedRevision {
+		return Account{}, ErrConnectionNamespaceRevision
+	}
+	next, changed, err := applyAccountConnectionUpdate(current, update)
+	if err != nil {
+		return Account{}, err
+	}
+	if !changed {
+		if err := tx.Commit(ctx); err != nil {
+			return Account{}, err
+		}
+		return next, nil
+	}
+	clientSecret, err := s.enc(next.ClientSecret)
+	if err != nil {
+		return Account{}, fmt.Errorf("encrypt client secret: %w", err)
+	}
+	// A destination change drops the listing token (applyAccountConnectionUpdate).
+	dropBearer := current.BearerToken != "" && next.BearerToken == ""
+	updated, err := s.scanAccount(tx.QueryRow(ctx, `
+UPDATE narthex_accounts
+SET label=$2, url=$3, token_endpoint=$4, client_id=$5, client_secret=$6, resource=$7,
+    bearer_token=CASE WHEN $10 THEN '' ELSE bearer_token END, revision=revision+1
+WHERE name=$1 AND incarnation_id=$8 AND revision=$9
+RETURNING `+accountCols,
+		name, next.Label, next.URL, next.TokenEndpoint, next.ClientID, clientSecret, next.Resource,
+		expectedIncarnationID, expectedRevision, dropBearer))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Account{}, ErrConnectionNamespaceRevision
 	}
 	if err != nil {
 		return Account{}, err
@@ -3415,7 +2948,7 @@ func (s *PgStore) DeleteNamespace(ctx context.Context, slug string, precondition
 // ---- PgStore: ConnectionNamespaceStore ----
 
 const connectionNamespaceSelect = `
-SELECT n.id,n.slug,n.label,n.revision,n.created_by,n.created_at,n.updated_at,
+SELECT n.id,n.slug,n.label,n.revision,n.created_by,n.created_at,n.updated_at,n.owner_subject,
        COALESCE(
            array_agg(m.subject ORDER BY m.subject) FILTER (WHERE m.subject IS NOT NULL),
            ARRAY[]::TEXT[]
@@ -3433,7 +2966,7 @@ func scanConnectionNamespace(row pgx.Row) (ConnectionNamespace, error) {
 		ns       ConnectionNamespace
 		subjects []string
 	)
-	if err := row.Scan(&ns.ID, &ns.Slug, &ns.Label, &ns.Revision, &ns.CreatedBy, &ns.CreatedAt, &ns.UpdatedAt, &subjects); err != nil {
+	if err := row.Scan(&ns.ID, &ns.Slug, &ns.Label, &ns.Revision, &ns.CreatedBy, &ns.CreatedAt, &ns.UpdatedAt, &ns.OwnerSubject, &subjects); err != nil {
 		return ConnectionNamespace{}, err
 	}
 	for _, subject := range subjects {
@@ -3448,7 +2981,7 @@ func scanConnectionNamespace(row pgx.Row) (ConnectionNamespace, error) {
 func loadConnectionNamespace(ctx context.Context, q connectionNamespaceQueryer, id string) (ConnectionNamespace, error) {
 	return scanConnectionNamespace(q.QueryRow(ctx, connectionNamespaceSelect+`
 WHERE n.id=$1
-GROUP BY n.id,n.slug,n.label,n.revision,n.created_by,n.created_at,n.updated_at`, id))
+GROUP BY n.id,n.slug,n.label,n.revision,n.created_by,n.created_at,n.updated_at,n.owner_subject`, id))
 }
 
 func (s *PgStore) ConnectionNamespaces(ctx context.Context) ([]ConnectionNamespace, error) {
@@ -3482,7 +3015,7 @@ func (s *PgStore) ConnectionNamespaceBySlug(ctx context.Context, slug string) (C
 	slug = normalizeConnectionNamespaceSlug(slug)
 	ns, err := scanConnectionNamespace(s.pool.QueryRow(ctx, connectionNamespaceSelect+`
 WHERE n.slug=$1
-GROUP BY n.id,n.slug,n.label,n.revision,n.created_by,n.created_at,n.updated_at`, slug))
+GROUP BY n.id,n.slug,n.label,n.revision,n.created_by,n.created_at,n.updated_at,n.owner_subject`, slug))
 	if err != nil {
 		return ConnectionNamespace{}, false
 	}
@@ -3512,8 +3045,8 @@ SELECT EXISTS(
 		return ConnectionNamespace{}, ErrConnectionNamespaceExists
 	}
 	if _, err := tx.Exec(ctx, `
-	INSERT INTO narthex_connection_namespaces (id,slug,label,revision,created_by,created_at,updated_at)
-	VALUES ($1,$2,$3,$4,$5,$6,$7)`, ns.ID, ns.Slug, ns.Label, ns.Revision, ns.CreatedBy, ns.CreatedAt, ns.UpdatedAt); err != nil {
+	INSERT INTO narthex_connection_namespaces (id,slug,label,revision,created_by,created_at,updated_at,owner_subject)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, ns.ID, ns.Slug, ns.Label, ns.Revision, ns.CreatedBy, ns.CreatedAt, ns.UpdatedAt, ns.OwnerSubject); err != nil {
 		return ConnectionNamespace{}, err
 	}
 	for _, grant := range ns.ManagerGrants {
@@ -3532,10 +3065,10 @@ VALUES ($1,$2)`, ns.ID, grant.Subject); err != nil {
 func loadConnectionNamespaceForUpdate(ctx context.Context, tx pgx.Tx, id string) (ConnectionNamespace, error) {
 	var ns ConnectionNamespace
 	err := tx.QueryRow(ctx, `
-	SELECT id,slug,label,revision,created_by,created_at,updated_at
+	SELECT id,slug,label,revision,created_by,created_at,updated_at,owner_subject
 FROM narthex_connection_namespaces
 WHERE id=$1
-FOR UPDATE`, id).Scan(&ns.ID, &ns.Slug, &ns.Label, &ns.Revision, &ns.CreatedBy, &ns.CreatedAt, &ns.UpdatedAt)
+FOR UPDATE`, id).Scan(&ns.ID, &ns.Slug, &ns.Label, &ns.Revision, &ns.CreatedBy, &ns.CreatedAt, &ns.UpdatedAt, &ns.OwnerSubject)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ConnectionNamespace{}, ErrConnectionNamespaceNotFound
 	}
@@ -3580,6 +3113,12 @@ func (s *PgStore) updateConnectionNamespaceTx(ctx context.Context, tx pgx.Tx, up
 	}
 	if update.CreatedBy != "" && strings.TrimSpace(update.CreatedBy) != current.CreatedBy {
 		return ConnectionNamespace{}, errors.New("connection namespace creator is immutable")
+	}
+	if update.OwnerSubject != current.OwnerSubject {
+		return ConnectionNamespace{}, errors.New("connection namespace ownership is immutable")
+	}
+	if current.OwnerSubject != "" && !sameManagerGrants(normalizedManagerGrants(update.ManagerGrants), []ConnectionNamespaceManagerGrant{{Subject: current.OwnerSubject}}) {
+		return ConnectionNamespace{}, errors.New("personal folders cannot delegate management")
 	}
 	label := strings.TrimSpace(update.Label)
 	if label == "" {
@@ -3752,12 +3291,17 @@ WHERE tools ? $1 OR approval ? $1`, account); err != nil {
 // revision-bound dispatch check blocks it after the move) or observes this
 // cancellation and cannot release the waiter at all.
 func cancelPendingForAccountMoveTx(ctx context.Context, tx pgx.Tx, account string) error {
-	_, err := tx.Exec(ctx, `
-UPDATE pending_calls
+	for _, table := range pendingCallTables {
+		_, err := tx.Exec(ctx, `
+UPDATE `+table+`
 SET status='cancelled', decided_at=now(), decided_by='engine',
     decision_note='connection ownership changed while approval was pending'
 WHERE account=$1 AND status='pending' AND expires_at > now()`, account)
-	return err
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // MoveAccountToConnectionNamespace changes a credential ownership boundary by
@@ -3805,6 +3349,9 @@ func (s *PgStore) MoveAccountToConnectionNamespace(ctx context.Context, name, ex
 	proposed.ConnectionScope = assignment.Scope
 	proposed.OwnerSubject = assignment.OwnerSubject
 	proposed.Group = target.Label
+	if err := validatePersonalNamespaceAccount(target, proposed); err != nil {
+		return Account{}, err
+	}
 	moveNamespaceIDs := []string{current.ConnectionNamespaceID, proposed.ConnectionNamespaceID}
 	// The registry lock freezes store-managed client scope membership. Lock the
 	// current candidates in ID order before taking the namespace advisories, then
@@ -3853,294 +3400,63 @@ WHERE name=$1`, current.Name, current.Group, current.ConnectionNamespaceID, curr
 	return current, nil
 }
 
-// ---- PgStore: durable approval lifecycle ----
-//
-// Approval decisions are conditional transitions. In particular, a decision
-// may only move a still-pending row whose persisted deadline has not elapsed.
-// This prevents a late Approve from reviving a timed-out call and gives every
-// Engine instance one authoritative result to observe.
+var _ MemberCredentialStore = (*PgStore)(nil)
 
-const pendingCallColumns = `id,ts,connector,account,account_incarnation_id,account_revision,connection_namespace_id,tool,args,status,expires_at,decided_at,decided_by,decision_note,kind`
-
-type pendingCallScanner interface {
-	Scan(...any) error
-}
-
-func (s *PgStore) scanPendingCall(row pendingCallScanner) (PendingCall, error) {
-	var (
-		p       PendingCall
-		args    string
-		expires time.Time
-	)
-	if err := row.Scan(
-		&p.ID, &p.TS, &p.Connector, &p.Account, &p.AccountIncarnationID, &p.AccountRevision, &p.ConnectionNamespaceID, &p.Tool, &args, &p.Status,
-		&expires, &p.DecidedAt, &p.DecidedBy, &p.DecisionNote, &p.Kind,
-	); err != nil {
-		return PendingCall{}, err
-	}
-	p.ExpiresAt = &expires
-	plainArgs, err := s.dec(args)
-	if err != nil {
-		return PendingCall{}, fmt.Errorf("decrypt pending call %q arguments: %w", p.ID, err)
-	}
-	if err := json.Unmarshal([]byte(plainArgs), &p.Args); err != nil {
-		return PendingCall{}, fmt.Errorf("pending call %q args: %w", p.ID, err)
-	}
-	// decided_by/decision_note are encrypted at rest like the audit error
-	// column; legacy plaintext rows read through s.dec's passthrough.
-	decidedBy, err := s.dec(p.DecidedBy)
-	if err != nil {
-		return PendingCall{}, fmt.Errorf("decrypt pending call %q decider: %w", p.ID, err)
-	}
-	decisionNote, err := s.dec(p.DecisionNote)
-	if err != nil {
-		return PendingCall{}, fmt.Errorf("decrypt pending call %q decision note: %w", p.ID, err)
-	}
-	p.DecidedBy, p.DecisionNote = decidedBy, decisionNote
-	return p, nil
-}
-
-func (s *PgStore) LogPending(ctx context.Context, p PendingCall) error {
-	if err := normalizePendingCall(&p); err != nil {
-		return err
-	}
-	args := p.Args
-	if args == nil {
-		args = map[string]any{} // column is NOT NULL '{}'
-	}
-	b, err := json.Marshal(args)
-	if err != nil {
-		return err
-	}
-	encryptedArgs, err := s.enc(string(b))
-	if err != nil {
-		return fmt.Errorf("encrypt pending call arguments: %w", err)
-	}
-	_, err = s.pool.Exec(ctx, `
-INSERT INTO pending_calls
-    (id,ts,connector,account,account_incarnation_id,account_revision,connection_namespace_id,tool,args,status,expires_at,kind)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-		p.ID, p.TS, p.Connector, p.Account, p.AccountIncarnationID, p.AccountRevision, p.ConnectionNamespaceID,
-		p.Tool, encryptedArgs, p.Status, p.ExpiresAt, p.Kind)
-	return err
-}
-
-// ApprovalCall reads one approval row for cross-instance waiters and console
-// error handling. It intentionally includes terminal history.
-func (s *PgStore) ApprovalCall(ctx context.Context, id string) (PendingCall, bool, error) {
-	p, err := s.scanPendingCall(s.pool.QueryRow(ctx,
-		`SELECT `+pendingCallColumns+` FROM pending_calls WHERE id=$1`, id))
+func (s *PgStore) MemberCredential(ctx context.Context, account, subject string) (MemberCredential, bool, error) {
+	c := MemberCredential{Account: account, Subject: subject}
+	err := s.pool.QueryRow(ctx, `
+SELECT incarnation_id, access_token, refresh_token, bearer_token, updated_at
+FROM narthex_account_member_credentials
+WHERE account_name=$1 AND subject=$2`, account, subject).Scan(
+		&c.IncarnationID, &c.AccessToken, &c.RefreshToken, &c.BearerToken, &c.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return PendingCall{}, false, nil
+		return MemberCredential{}, false, nil
 	}
 	if err != nil {
-		return PendingCall{}, false, err
+		return MemberCredential{}, false, err
 	}
-	return p, true, nil
-}
-
-func (s *PgStore) pendingTransitionResult(ctx context.Context, id, wanted string) (PendingCall, error) {
-	p, found, err := s.ApprovalCall(ctx, id)
-	if err != nil {
-		return PendingCall{}, err
-	}
-	if !found {
-		return PendingCall{}, ErrApprovalNotFound
-	}
-	if p.Status == wanted { // idempotent retry of the same terminal action
-		return p, nil
-	}
-	if p.Status == ApprovalPending && approvalIsDue(p, time.Now()) {
-		return p, ErrApprovalExpired
-	}
-	return p, ErrApprovalNotPending
-}
-
-// SetDecision is the compatibility wrapper for direct store callers. It uses
-// DecidePending, so it never overwrites a previous terminal decision.
-func (s *PgStore) SetDecision(ctx context.Context, id, status string) error {
-	_, err := s.DecidePending(ctx, id, ApprovalDecision{Status: status})
-	return err
-}
-
-// DecidePending atomically transitions pending -> approved|denied. The
-// deadline predicate is inside the UPDATE (rather than only in Go) so two
-// console requests and a timeout race cannot both win.
-func (s *PgStore) DecidePending(ctx context.Context, id string, decision ApprovalDecision) (PendingCall, error) {
-	decision, err := normalizeHumanDecision(decision)
-	if err != nil {
-		return PendingCall{}, err
-	}
-	actor, note, err := s.encryptDecisionMetadata(decision.Actor, decision.Note)
-	if err != nil {
-		return PendingCall{}, err
-	}
-	p, err := s.scanPendingCall(s.pool.QueryRow(ctx, `
-UPDATE pending_calls
-SET status=$2, decided_at=now(), decided_by=$3, decision_note=$4
-WHERE id=$1 AND status='pending' AND expires_at > now()
-RETURNING `+pendingCallColumns, id, decision.Status, actor, note))
-	if err == nil {
-		return p, nil
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return PendingCall{}, err
-	}
-	return s.pendingTransitionResult(ctx, id, decision.Status)
-}
-
-// encryptDecisionMetadata applies the at-rest cipher to caller-supplied
-// approval decision metadata before it is written to decided_by/decision_note.
-// Engine-written constants (for example 'engine' / 'approval deadline
-// elapsed') carry no caller input and stay plaintext literals in SQL; s.dec's
-// passthrough reads both forms.
-func (s *PgStore) encryptDecisionMetadata(actor, note string) (string, string, error) {
-	encActor, err := s.enc(actor)
-	if err != nil {
-		return "", "", fmt.Errorf("encrypt approval actor: %w", err)
-	}
-	encNote, err := s.enc(note)
-	if err != nil {
-		return "", "", fmt.Errorf("encrypt approval note: %w", err)
-	}
-	return encActor, encNote, nil
-}
-
-// ExpirePending atomically transitions only a due pending call. Calling it
-// again after a successful expiry is idempotent.
-func (s *PgStore) ExpirePending(ctx context.Context, id string, now time.Time) (PendingCall, error) {
-	p, err := s.scanPendingCall(s.pool.QueryRow(ctx, `
-UPDATE pending_calls
-SET status='expired', decided_at=now(), decided_by='engine', decision_note='approval deadline elapsed'
-WHERE id=$1 AND status='pending' AND expires_at <= $2
-RETURNING `+pendingCallColumns, id, now))
-	if err == nil {
-		return p, nil
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return PendingCall{}, err
-	}
-	return s.pendingTransitionResult(ctx, id, ApprovalExpired)
-}
-
-// CancelPending records that the original MCP request ended before a human
-// decision. It cannot cancel a genuinely timed-out call; that row becomes
-// expired instead.
-func (s *PgStore) CancelPending(ctx context.Context, id, actor, note string) (PendingCall, error) {
-	actor = strings.TrimSpace(actor)
-	if actor == "" {
-		actor = "engine"
-	}
-	note = strings.TrimSpace(note)
-	if len(actor) > maxApprovalActorBytes || len(note) > maxApprovalNoteBytes {
-		return PendingCall{}, errors.New("approval cancellation metadata is too long")
-	}
-	encActor, encNote, err := s.encryptDecisionMetadata(actor, note)
-	if err != nil {
-		return PendingCall{}, err
-	}
-	p, err := s.scanPendingCall(s.pool.QueryRow(ctx, `
-UPDATE pending_calls
-SET status='cancelled', decided_at=now(), decided_by=$2, decision_note=$3
-WHERE id=$1 AND status='pending' AND expires_at > now()
-RETURNING `+pendingCallColumns, id, encActor, encNote))
-	if err == nil {
-		return p, nil
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return PendingCall{}, err
-	}
-	return s.pendingTransitionResult(ctx, id, ApprovalCancelled)
-}
-
-// ExpireTimedOutPending is the safe maintenance sweep: only rows whose stored
-// deadline has passed are marked expired. It deliberately does not blanket-
-// expire all pending rows at process startup.
-func (s *PgStore) ExpireTimedOutPending(ctx context.Context, now time.Time) (int64, error) {
-	tag, err := s.pool.Exec(ctx, `
-UPDATE pending_calls
-SET status='expired', decided_at=now(), decided_by='engine', decision_note='approval deadline elapsed'
-WHERE status='pending' AND expires_at <= $1`, now)
-	if err != nil {
-		return 0, err
-	}
-	return tag.RowsAffected(), nil
-}
-
-// ApprovalRecovery summarizes startup recovery. Non-expired rows are
-// cancelled, not approved or replayed: their original MCP transport request
-// ended with the previous Engine process and generic tool calls are not safe to
-// re-run from stored arguments.
-type ApprovalRecovery struct {
-	Expired   int64
-	Cancelled int64
-}
-
-func (s *PgStore) RecoverPendingApprovals(ctx context.Context, now time.Time) (ApprovalRecovery, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return ApprovalRecovery{}, err
-	}
-	defer tx.Rollback(ctx)
-
-	result := ApprovalRecovery{}
-	tag, err := tx.Exec(ctx, `
-UPDATE pending_calls
-SET status='expired', decided_at=now(), decided_by='engine', decision_note='approval deadline elapsed'
-WHERE status='pending' AND expires_at <= $1`, now)
-	if err != nil {
-		return ApprovalRecovery{}, err
-	}
-	result.Expired = tag.RowsAffected()
-
-	// Only rows still pending after the deadline sweep are cancelled. This is
-	// an explicit interrupted-request outcome, not a fabricated timeout.
-	tag, err = tx.Exec(ctx, `
-UPDATE pending_calls
-SET status='cancelled', decided_at=now(), decided_by='engine',
-    decision_note='Engine restarted; original MCP request was not replayed'
-WHERE status='pending'`)
-	if err != nil {
-		return ApprovalRecovery{}, err
-	}
-	result.Cancelled = tag.RowsAffected()
-	if err := tx.Commit(ctx); err != nil {
-		return ApprovalRecovery{}, err
-	}
-	return result, nil
-}
-
-// ExpireOrphanedPending remains for source compatibility with older Engine
-// callers. Its corrected behavior is deadline-only; use
-// RecoverPendingApprovals at startup when interrupted waits should be marked
-// cancelled as well.
-func (s *PgStore) ExpireOrphanedPending(ctx context.Context) (int64, error) {
-	return s.ExpireTimedOutPending(ctx, time.Now())
-}
-
-func (s *PgStore) PendingCalls(ctx context.Context) ([]PendingCall, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+pendingCallColumns+` FROM pending_calls ORDER BY ts DESC LIMIT 500`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []PendingCall
-	for rows.Next() {
-		p, err := s.scanPendingCall(rows)
-		if err != nil {
-			// A single unreadable row (e.g. a decrypt failure from a
-			// wrong/rotated key) must not fail the whole list: console.go turns
-			// a PendingCalls error into a 502 for every caller, hiding all
-			// pending and historical approvals instead of just the one bad
-			// record. Match PgStore.Accounts: log (row content, never
-			// decrypted/attempted-decrypt values) and skip just this row.
-			// scanPendingCall's single-row callers (ApprovalCall,
-			// DecidePending, ExpirePending, CancelPending) keep propagating the
-			// error for their one row — only this list path omits-and-logs.
-			log.Printf("engine: omit unreadable pending call: %v", err)
-			continue
+	for _, field := range []*string{&c.AccessToken, &c.RefreshToken, &c.BearerToken} {
+		if *field, err = s.dec(*field); err != nil {
+			return MemberCredential{}, false, fmt.Errorf("decrypt member credential for %q: %w", account, err)
 		}
-		out = append(out, p)
 	}
-	return out, rows.Err()
+	return c, true, nil
+}
+
+func (s *PgStore) PutMemberCredential(ctx context.Context, credential MemberCredential) error {
+	if credential.Subject == "" || credential.IncarnationID == "" {
+		return ErrAccountIncarnation
+	}
+	encrypted := [3]string{}
+	for i, value := range []string{credential.AccessToken, credential.RefreshToken, credential.BearerToken} {
+		var err error
+		if encrypted[i], err = s.enc(value); err != nil {
+			return fmt.Errorf("encrypt member credential: %w", err)
+		}
+	}
+	tag, err := s.pool.Exec(ctx, `
+INSERT INTO narthex_account_member_credentials
+	(account_name, subject, incarnation_id, access_token, refresh_token, bearer_token, updated_at)
+SELECT name, $2, incarnation_id, $4, $5, $6, $7
+FROM narthex_accounts
+WHERE name=$1 AND incarnation_id=$3
+ON CONFLICT (account_name, subject) DO UPDATE SET
+	incarnation_id=EXCLUDED.incarnation_id, access_token=EXCLUDED.access_token,
+	refresh_token=EXCLUDED.refresh_token, bearer_token=EXCLUDED.bearer_token,
+	updated_at=EXCLUDED.updated_at`,
+		credential.Account, credential.Subject, credential.IncarnationID,
+		encrypted[0], encrypted[1], encrypted[2], credential.UpdatedAt)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrAccountIncarnation
+	}
+	return nil
+}
+
+func (s *PgStore) DeleteMemberCredential(ctx context.Context, account, subject string) error {
+	_, err := s.pool.Exec(ctx, `
+DELETE FROM narthex_account_member_credentials WHERE account_name=$1 AND subject=$2`, account, subject)
+	return err
 }

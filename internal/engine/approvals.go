@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -33,17 +34,26 @@ var (
 // A status of approved does not permit automatic replay after an Engine
 // restart. The original MCP request is not a durable, replay-safe command.
 type PendingCall struct {
-	ID           string         `json:"id"`
-	TS           time.Time      `json:"ts"`
-	Connector    string         `json:"connector"`
-	Account      string         `json:"account"`
-	Tool         string         `json:"tool"` // BARE tool name
-	Args         map[string]any `json:"args,omitempty"`
-	Status       string         `json:"status"` // pending | approved | denied | expired | cancelled
-	ExpiresAt    *time.Time     `json:"expires_at,omitempty"`
-	DecidedAt    *time.Time     `json:"decided_at,omitempty"`
-	DecidedBy    string         `json:"decided_by,omitempty"`
-	DecisionNote string         `json:"decision_note,omitempty"`
+	CallerSubject string `json:"-"`
+	// Opaque per-invocation digest. This identifies the tool step without
+	// disclosing a run ID, caller identity, tool arguments or decision right.
+	ApprovalRef string `json:"approvalRef,omitempty"`
+	// PrivateOwnerSubject restricts private linked-account approvals independently
+	// of the parent MCP connection's managers and one-time notification links.
+	PrivateOwnerSubject string         `json:"-"`
+	InspectionRequired  bool           `json:"inspectionRequired,omitempty"`
+	CanDecide           *bool          `json:"canDecide,omitempty"`
+	ID                  string         `json:"id"`
+	TS                  time.Time      `json:"ts"`
+	Connector           string         `json:"connector"`
+	Account             string         `json:"account"`
+	Tool                string         `json:"tool"` // BARE tool name
+	Args                map[string]any `json:"args,omitempty"`
+	Status              string         `json:"status"` // pending | approved | denied | expired | cancelled
+	ExpiresAt           *time.Time     `json:"expires_at,omitempty"`
+	DecidedAt           *time.Time     `json:"decided_at,omitempty"`
+	DecidedBy           string         `json:"decided_by,omitempty"`
+	DecisionNote        string         `json:"decision_note,omitempty"`
 	// Kind is "read" or "write", captured from the tool's annotations (or the
 	// readOnlyTool name heuristic) at park time — the live mcp.Tool is not
 	// necessarily reachable any more once the call is decided or has timed
@@ -51,6 +61,10 @@ type PendingCall struct {
 	// logged before this field existed read back as "" (mobile-notifications
 	// MOBI-13/MOBI-14: feeds the structured webhook/Slack/push "kind" field).
 	Kind string `json:"kind,omitempty"`
+	// Annotations are the upstream tool's declared MCP behaviour hints,
+	// captured at park time for the same reason as Kind. Display only: they
+	// are untrusted and never decide whether a call parks (tool_hints.go).
+	Annotations *ToolHints `json:"annotations,omitempty"`
 
 	// AccountIncarnationID, AccountRevision, and ConnectionNamespaceID bind a
 	// parked request to the exact credential ownership generation that presented
@@ -58,6 +72,10 @@ type PendingCall struct {
 	// must never let an old approval dispatch through newly reassigned
 	// credentials.  The fields are optional only to keep historical audit rows
 	// readable; every Gateway-created pending call supplies all three.
+	// Private standalone website approvals instead bind Account to the linked
+	// account ID, AccountIncarnationID to its saved browser flow ID, and
+	// AccountRevision to its credential revision. Their namespace stays empty;
+	// the browser approval verifier requires that exact owner's current profile.
 	AccountIncarnationID  string `json:"account_incarnation_id,omitempty"`
 	AccountRevision       int64  `json:"account_revision,omitempty"`
 	ConnectionNamespaceID string `json:"connection_namespace_id,omitempty"`
@@ -93,7 +111,7 @@ type ApprovalLifecycle interface {
 	ApprovalCall(ctx context.Context, id string) (PendingCall, bool, error)
 }
 
-// maxPendingRecords caps the FileStore slice, mirroring the audit ring.
+// Retain recent history and any older request that can still be decided.
 const maxPendingRecords = 500
 
 const (
@@ -101,10 +119,29 @@ const (
 	maxApprovalNoteBytes  = 2 << 10
 )
 
+func validPrivateApprovalID(id string) bool {
+	if !strings.HasPrefix(id, "private_") || len(id) != len("private_")+32 {
+		return false
+	}
+	for _, ch := range strings.TrimPrefix(id, "private_") {
+		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func normalizePendingCall(p *PendingCall) error {
+	if p.PrivateOwnerSubject != "" && !validActorIdentifier(p.PrivateOwnerSubject) {
+		return errors.New("invalid private approval owner")
+	}
 	p.ID = strings.TrimSpace(p.ID)
 	if p.ID == "" {
 		return errors.New("pending call id is required")
+	}
+	private := p.PrivateOwnerSubject != ""
+	if strings.HasPrefix(p.ID, "private_") != private || private && !validPrivateApprovalID(p.ID) {
+		return errors.New("private approval requires a reserved private ID and owner")
 	}
 	if p.Status == "" {
 		p.Status = ApprovalPending
@@ -209,7 +246,12 @@ func (s *FileStore) LogPending(_ context.Context, p PendingCall) error {
 	}
 	s.pending = append(s.pending, copyPendingCall(p))
 	if len(s.pending) > maxPendingRecords {
-		s.pending = s.pending[len(s.pending)-maxPendingRecords:]
+		cutoff := len(s.pending) - maxPendingRecords
+		now := time.Now()
+		older := slices.DeleteFunc(s.pending[:cutoff], func(call PendingCall) bool {
+			return call.Status != ApprovalPending || (call.ExpiresAt != nil && !call.ExpiresAt.After(now))
+		})
+		s.pending = append(older, s.pending[cutoff:]...)
 	}
 	return nil
 }

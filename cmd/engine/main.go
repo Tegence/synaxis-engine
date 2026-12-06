@@ -13,7 +13,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -21,6 +21,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -32,10 +33,12 @@ import (
 )
 
 func main() {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
 	rootCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := runEngine(rootCtx); err != nil && !errors.Is(err, context.Canceled) {
-		log.Fatalf("engine: %v", err)
+		slog.Error("engine fatal exit", "error", err)
+		os.Exit(1)
 	}
 }
 
@@ -67,16 +70,16 @@ func runEngine(rootCtx context.Context) error {
 	localAdminAuth := security.localAdminAuth
 	trustProxyHeaders := security.trustProxyHeaders
 	if trustProxyHeaders {
-		log.Printf("engine: ENGINE_TRUST_PROXY_HEADERS enabled — login/consent rate limiting keys on the trusted X-Forwarded-For hop; only use this behind an operator-controlled reverse proxy")
+		slog.Info("ENGINE_TRUST_PROXY_HEADERS enabled; login/consent rate limiting keys on trusted X-Forwarded-For hop")
 	}
 	accountsPath := envOr("ACCOUNTS_PATH", "accounts.json")
 	if security.generatedPassword {
 		// Development mode intentionally avoids a compiled-in credential. This
 		// value is useful only on the local terminal that launched the Engine.
-		log.Printf("engine: DEVELOPMENT MODE generated temporary ENGINE_PASSWORD=%q", password)
+		slog.Warn("DEVELOPMENT MODE generated temporary ENGINE_PASSWORD", "password", password)
 	}
 	if security.generatedSecret {
-		log.Printf("engine: DEVELOPMENT MODE generated an ephemeral ENGINE_SECRET; sessions and OAuth grants will reset on restart")
+		slog.Warn("DEVELOPMENT MODE generated ephemeral ENGINE_SECRET; sessions and OAuth grants will reset on restart")
 	}
 
 	// --- MCP server (Claude-facing) ---
@@ -98,30 +101,40 @@ func runEngine(rootCtx context.Context) error {
 			pg.Close()
 			return fmt.Errorf("token encryption migration: %w", err)
 		} else if enabled {
-			log.Printf("engine: token encryption at rest ENABLED")
+			slog.Info("token encryption at rest enabled")
 		} else {
-			log.Printf("engine: WARNING token encryption DISABLED for self-hosted development (set ENGINE_ENCRYPTION_KEY before storing real credentials)")
+			slog.Warn("token encryption disabled for self-hosted development; set ENGINE_ENCRYPTION_KEY before storing real credentials")
 		}
 		// Recover according to the persisted lifecycle. Calls whose deadline
-		// genuinely elapsed are expired; still-live rows are explicitly cancelled
-		// because their original MCP request died with the previous process and
-		// generic tool calls must never be replayed from stored arguments.
+		// genuinely elapsed are expired; still-live rows whose owning process
+		// stopped heartbeating are explicitly cancelled because their original
+		// MCP request died with that process and generic tool calls must never
+		// be replayed from stored arguments. Rows a live process (such as the
+		// revision still serving during a rollout) heartbeats stay parked.
 		if recovery, err := pg.RecoverPendingApprovals(runCtx, time.Now()); err != nil {
-			log.Printf("engine: recover interrupted pending approvals: %v", err)
+			slog.Warn("recover interrupted pending approvals failed", "error", err)
 		} else if recovery.Expired > 0 || recovery.Cancelled > 0 {
-			log.Printf("engine: recovered pending approvals: expired=%d cancelled=%d", recovery.Expired, recovery.Cancelled)
+			slog.Info("recovered pending approvals", "expired", recovery.Expired, "cancelled", recovery.Cancelled)
 		}
 		store = pg
-		log.Printf("engine: using Postgres account store")
+		slog.Info("using Postgres account store")
 	} else {
+		// FileStore is single-instance: refuse a second Engine process on
+		// the same file rather than let the two overwrite each other.
+		releaseFileStore, err := engine.LockFileStore(accountsPath)
+		if err != nil {
+			return err
+		}
+		defer releaseFileStore()
 		fs, err := engine.LoadFileStore(accountsPath)
 		if err != nil {
 			return fmt.Errorf("load accounts (%s): %w", accountsPath, err)
 		}
 		store = fs
-		log.Printf("engine: using file account store (%s)", accountsPath)
+		slog.Info("using file account store", "path", accountsPath)
 	}
-	var watchDone <-chan struct{}
+	var watchDone, browserDone <-chan struct{}
+	budget := &shutdownBudget{}
 	// A future durable dependency (for example, the audit writer) can expose
 	// Shutdown(context.Context) and be drained here without changing the
 	// process lifecycle. PgStore currently exposes Close(), which remains the
@@ -130,17 +143,24 @@ func runEngine(rootCtx context.Context) error {
 		// A listener failure is also a terminal Engine condition. Cancel the
 		// watcher before closing its store, not only when the OS sends SIGTERM.
 		cancelRun()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), engineShutdownTimeout)
+		shutdownCtx, cancel := budget.context()
 		defer cancel()
 		if watchDone != nil {
 			select {
 			case <-watchDone:
 			case <-shutdownCtx.Done():
-				log.Printf("engine: background watcher did not stop before shutdown deadline")
+				slog.Warn("background watcher did not stop before shutdown deadline")
+			}
+		}
+		if browserDone != nil {
+			select {
+			case <-browserDone:
+			case <-shutdownCtx.Done():
+				slog.Warn("browser cleanup did not stop before shutdown deadline")
 			}
 		}
 		if err := shutdownEngineDependencies(shutdownCtx, store); err != nil {
-			log.Printf("engine: dependency shutdown: %v", err)
+			slog.Warn("dependency shutdown failed", "error", err)
 		}
 	}()
 	builtInCtx, builtInCancel := context.WithTimeout(runCtx, 30*time.Second)
@@ -158,9 +178,10 @@ func runEngine(rootCtx context.Context) error {
 	libraryStore, _ := store.(engine.LibraryStore)
 	registerBuiltinTools(s, auditSink, libraryStore)
 	actx, cancel := context.WithTimeout(runCtx, 60*time.Second)
+	gw.PrimeProjectionVersion(actx)
 	n := gw.Aggregate(actx)
 	cancel()
-	log.Printf("engine: aggregated %d tools across %d account(s) from %s", n, len(store.Accounts()), accountsPath)
+	slog.Info("aggregated initial tools", "tools", n, "accounts", len(store.Accounts()), "source", accountsPath)
 
 	// --- background reliability: refresh OAuth tokens before they expire, and
 	//     alert on account down/recovered transitions ---
@@ -175,7 +196,7 @@ func runEngine(rootCtx context.Context) error {
 		if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
 			gw.SetApprovalTimeout(time.Duration(secs) * time.Second)
 		} else {
-			log.Printf("engine: invalid APPROVAL_TIMEOUT_SECONDS %q — using default 180s", v)
+			slog.Warn("invalid APPROVAL_TIMEOUT_SECONDS; using default 180s", "value", v)
 		}
 	}
 	// --- flight recorder: payload recording for /mcp + audit retention ---
@@ -186,11 +207,11 @@ func runEngine(rootCtx context.Context) error {
 		if d, err := strconv.Atoi(v); err == nil && d >= 0 {
 			retentionDays = d
 		} else {
-			log.Printf("engine: invalid AUDIT_RETENTION_DAYS %q — using default 30", v)
+			slog.Warn("invalid AUDIT_RETENTION_DAYS; using default 30", "value", v)
 		}
 	}
 	gw.SetAuditRetention(time.Duration(retentionDays) * 24 * time.Hour)
-	log.Printf("engine: flight recorder — /mcp payload recording=%v, audit retention=%dd (0=keep forever)", recordDefault, retentionDays)
+	slog.Info("flight recorder configured", "record_payloads", recordDefault, "audit_retention_days", retentionDays)
 
 	watcherDone := make(chan struct{})
 	watchDone = watcherDone
@@ -198,7 +219,7 @@ func runEngine(rootCtx context.Context) error {
 		defer close(watcherDone)
 		gw.StartWatch(runCtx, 30*time.Minute)
 	}()
-	log.Printf("engine: refresh-ahead + alert watch started (every 30m; webhook configured=%v)", os.Getenv("ALERT_WEBHOOK_URL") != "")
+	slog.Info("refresh-ahead and alert watch started", "interval", "30m", "webhook_configured", os.Getenv("ALERT_WEBHOOK_URL") != "")
 
 	// --- OAuth AS protecting the MCP endpoint ---
 	as := oauthas.New(issuer, password, secret)
@@ -221,7 +242,7 @@ func runEngine(rootCtx context.Context) error {
 		if err := as.ConfigureHostedConsent(consentURL, consentPublicKey); err != nil {
 			return fmt.Errorf("hosted consent configuration: %w", err)
 		}
-		log.Printf("engine: hosted OAuth consent delegation enabled")
+		slog.Info("hosted OAuth consent delegation enabled")
 	}
 	actorVerifier, err := hostedActorVerifierFromEnv(consentPublicKey, issuer)
 	if err != nil {
@@ -236,7 +257,7 @@ func runEngine(rootCtx context.Context) error {
 		// configuration-dependent bypass around the signed actor boundary.
 		localAdminAuth = false
 		legacyAdmin = false
-		log.Printf("engine: hosted Platform actor assertions enabled")
+		slog.Info("hosted Platform actor assertions enabled")
 	}
 	usageCtx, usageCancel := context.WithTimeout(runCtx, 10*time.Second)
 	usageGate, err := hostedUsageGateFromEnv(usageCtx, store, consentPublicKey)
@@ -246,10 +267,10 @@ func runEngine(rootCtx context.Context) error {
 	}
 	if usageGate != nil {
 		gw.SetUsageGate(usageGate)
-		log.Printf(
-			"engine: hosted usage enforcement enabled for workspace %s generation %d",
-			usageGate.Identity().WorkspaceID,
-			usageGate.Identity().EngineGeneration,
+		slog.Info(
+			"hosted usage enforcement enabled",
+			"workspace_id", usageGate.Identity().WorkspaceID,
+			"engine_generation", usageGate.Identity().EngineGeneration,
 		)
 	}
 	// Bind access tokens to the resource serving their path: /mcp is the
@@ -271,7 +292,9 @@ func runEngine(rootCtx context.Context) error {
 		return "", false
 	})
 	as.SetClientResourceAuthorizer(gw.MCPClientAllowsOAuthClient)
+	as.SetResourceProjectionReady(gw.ProjectionReady)
 	as.SetHostedConsentAuthorizer(gw.AuthorizeMCPConsent)
+	as.SetHostedConsentReplacer(gw.ReplaceMCPConsent)
 	// Self-hosted Engines have the same subject-bound delivery model, with their
 	// established local administrator as the single durable identity. This keeps
 	// a personal connection private even when Claude or Codex connects directly
@@ -282,9 +305,7 @@ func runEngine(rootCtx context.Context) error {
 	// callback avoids sweeping a newly recreated endpoint's grants.
 	gw.SetTokenRevoker(as.RevokeResource)
 	gw.SetTokenEpochRevoker(as.RevokeResourceAtEpoch)
-	mcpHandler := engine.LimitMCPRequestBody(
-		server.NewStreamableHTTPServer(s, server.WithEndpointPath("/mcp")),
-	)
+	mcpHandler := engine.LimitMCPRequestBody(engine.NewStreamableMCPHandler(s, "/mcp"))
 
 	mux := http.NewServeMux()
 	as.Routes(mux)
@@ -344,7 +365,28 @@ func runEngine(rootCtx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("control contract configuration: %w", err)
 	}
+	accountOAuth, err := engine.NewLinkedAccountOAuth(os.Getenv("LINKED_ACCOUNT_OAUTH_CONFIG"), consoleURL)
+	if err != nil {
+		return fmt.Errorf("invalid linked-account OAuth configuration")
+	}
+	browserSignIn, err := engine.NewBrowserSignInService(os.Getenv("BROWSER_SIGN_IN_CONFIG"), store)
+	if err != nil {
+		return fmt.Errorf("invalid browser sign-in configuration")
+	}
+	if actorVerifier != nil {
+		if err := browserSignIn.ConfigureHostedBrowser(os.Getenv("ENGINE_EVENTS_URL"), os.Getenv("SYNAXIS_WORKSPACE_ID"), adminToken); err != nil {
+			slog.Warn("engine: hosted browser broker configuration unavailable")
+		}
+	}
+	browserWorkerDone := make(chan struct{})
+	browserDone = browserWorkerDone
+	go func() {
+		defer close(browserWorkerDone)
+		browserSignIn.Run(runCtx)
+	}()
 	consoleOptions := []engine.ConsoleOption{
+		engine.WithBrowserSignIn(browserSignIn),
+		engine.WithLinkedAccountOAuth(accountOAuth),
 		engine.WithAdminToken(adminToken),
 		engine.WithLocalAdminAuth(localAdminAuth),
 		engine.WithTrustProxyHeaders(trustProxyHeaders),
@@ -369,7 +411,7 @@ func runEngine(rootCtx context.Context) error {
 		return fmt.Errorf("skill draft generator configuration: %w", err)
 	} else if draftGenerator != nil {
 		consoleOptions = append(consoleOptions, engine.WithSkillDraftGenerator(draftGenerator))
-		log.Printf("engine: server-side skill draft generator enabled")
+		slog.Info("server-side skill draft generator enabled")
 	}
 	if actorVerifier != nil {
 		consoleOptions = append(consoleOptions, engine.WithPlatformActorVerifier(actorVerifier))
@@ -386,20 +428,47 @@ func runEngine(rootCtx context.Context) error {
 		consoleOptions...,
 	)
 	console.Routes(mux)
-	log.Printf("engine: machine control authentication enabled=%v local_admin_auth=%v", adminToken != "", localAdminAuth)
+	slog.Info("machine control authentication configured", "enabled", adminToken != "", "local_admin_auth", localAdminAuth)
 
 	registerLegacyAdminRoutes(mux, legacyAdmin, password, issuer, conn, store, gw)
 
-	httpServer := newEngineHTTPServer(port, mux)
+	if blockers := engine.MultiInstanceBlockers(store, security.generatedSecret); len(blockers) > 0 {
+		slog.Warn("engine: multi-instance ready=false (keep one instance)", "blockers", strings.Join(blockers, ","))
+	} else {
+		slog.Info("engine: multi-instance ready=true (state is shared through Postgres; see docs/PLATFORM_ARCHITECTURE.md before raising max instances)")
+	}
+	// Every request is routed and authorized against an endpoint projection
+	// no more than a second behind changes made through another instance.
+	httpServer := newEngineHTTPServer(port, engine.WithRequestObservability(gw.WithFreshProjection(mux)))
 	listener, err := net.Listen("tcp", httpServer.Addr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", httpServer.Addr, err)
 	}
-	log.Printf("synaxis engine on :%s — issuer %s legacy_admin=%v", port, issuer, legacyAdmin)
-	return serveEngineHTTP(runCtx, httpServer, listener)
+	slog.Info("synaxis engine listening", "port", port, "issuer", issuer, "legacy_admin", legacyAdmin)
+	return serveEngineHTTP(runCtx, httpServer, listener, budget)
 }
 
-const engineShutdownTimeout = 25 * time.Second
+// engineShutdownTimeout is everything after SIGTERM: Cloud Run sends SIGKILL
+// 10s later. The HTTP drain and the watcher/store shutdown share this one
+// deadline, so an idle instance (the usual case) leaves it all to cleanup.
+const engineShutdownTimeout = 9 * time.Second
+
+// engineRequestDrainGrace is how long in-flight requests may finish on their
+// own after SIGTERM. Anything still running then — an MCP GET listening
+// stream never finishes on its own — has its context cancelled so it ends
+// cleanly instead of being cut by SIGKILL. A var so tests can shorten it.
+var engineRequestDrainGrace = 6 * time.Second
+
+// shutdownBudget starts the shared post-SIGTERM deadline on first use.
+type shutdownBudget struct {
+	once     sync.Once
+	deadline time.Time
+}
+
+func (b *shutdownBudget) context() (context.Context, context.CancelFunc) {
+	b.once.Do(func() { b.deadline = time.Now().Add(engineShutdownTimeout) })
+	return context.WithDeadline(context.Background(), b.deadline)
+}
 
 // newEngineHTTPServer intentionally leaves WriteTimeout unset. MCP Streamable
 // HTTP responses may remain open while a model consumes a result, so a generic
@@ -416,10 +485,18 @@ func newEngineHTTPServer(port string, handler http.Handler) *http.Server {
 // testable and to keep listener ownership explicit. On termination it first
 // stops accepting new requests, then lets active MCP streams drain within the
 // platform-safe shutdown budget.
-func serveEngineHTTP(ctx context.Context, httpServer *http.Server, listener net.Listener) error {
+func serveEngineHTTP(ctx context.Context, httpServer *http.Server, listener net.Listener, budget *shutdownBudget) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if budget == nil {
+		budget = &shutdownBudget{}
+	}
+	// Request contexts derive from requestsCtx so the drain below can end
+	// handlers that never return on their own.
+	requestsCtx, cancelRequests := context.WithCancel(context.Background())
+	defer cancelRequests()
+	httpServer.BaseContext = func(net.Listener) context.Context { return requestsCtx }
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- httpServer.Serve(listener)
@@ -432,9 +509,11 @@ func serveEngineHTTP(ctx context.Context, httpServer *http.Server, listener net.
 		}
 		return fmt.Errorf("serve HTTP: %w", err)
 	case <-ctx.Done():
-		log.Printf("engine: shutdown requested; draining active HTTP requests")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), engineShutdownTimeout)
+		slog.Info("shutdown requested; draining active HTTP requests")
+		shutdownCtx, cancel := budget.context()
 		defer cancel()
+		stopRequests := time.AfterFunc(engineRequestDrainGrace, cancelRequests)
+		defer stopRequests.Stop()
 		if err := httpServer.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			// Shutdown timed out or encountered a listener failure. Force close so
 			// the serving goroutine cannot outlive process teardown, but retain the
@@ -517,6 +596,7 @@ func registerLegacyAdminRoutes(
 	// GET /admin/connect?name=&label=&group=&url=&password= bounces the
 	// browser to the upstream's OAuth; the callback stores + aggregates.
 	mux.HandleFunc("/admin/connect", func(w http.ResponseWriter, r *http.Request) {
+		engine.NoteDeprecated("route:/admin/connect")
 		q := r.URL.Query()
 		if q.Get("password") != password {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -552,6 +632,7 @@ func registerLegacyAdminRoutes(
 	// Token-auth connect (e.g. GitHub PAT): GET shows a form; POST stores the
 	// account and aggregates it. It is intentionally a compatibility-only route.
 	mux.HandleFunc("/admin/token", func(w http.ResponseWriter, r *http.Request) {
+		engine.NoteDeprecated("route:/admin/token")
 		if r.Method == http.MethodGet {
 			w.Header().Set("Content-Type", "text/html")
 			fmt.Fprint(w, tokenFormHTML)
@@ -634,7 +715,14 @@ func provisionGenerationFromEnv() (int64, error) {
 }
 
 func adminTokenFromEnv() string {
-	return envOr("SYNAXIS_ADMIN_TOKEN", os.Getenv("ENGINE_ADMIN_TOKEN"))
+	if token := os.Getenv("SYNAXIS_ADMIN_TOKEN"); token != "" {
+		return token
+	}
+	legacy := os.Getenv("ENGINE_ADMIN_TOKEN")
+	if legacy != "" {
+		engine.NoteDeprecated("env:ENGINE_ADMIN_TOKEN")
+	}
+	return legacy
 }
 
 // skillDraftGeneratorFromEnv configures the optional self-hosted drafting
@@ -795,6 +883,9 @@ func boolEnv(key string, fallback bool) (bool, error) {
 }
 
 func legacyAdminEnabledFromEnv() bool {
+	if os.Getenv("SYNAXIS_ENABLE_LEGACY_ADMIN") == "" && os.Getenv("ENGINE_ENABLE_LEGACY_ADMIN") != "" {
+		engine.NoteDeprecated("env:ENGINE_ENABLE_LEGACY_ADMIN")
+	}
 	raw := envOr("SYNAXIS_ENABLE_LEGACY_ADMIN", envOr("ENGINE_ENABLE_LEGACY_ADMIN", "false"))
 	enabled, err := strconv.ParseBool(raw)
 	if err != nil {

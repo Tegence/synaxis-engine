@@ -28,6 +28,27 @@ func lifecyclePending(id string, expires time.Time) PendingCall {
 	}
 }
 
+func TestFileStoreKeepsOlderLiveApproval(t *testing.T) {
+	store := lifecycleFileStore(t)
+	expires := time.Now().Add(time.Hour)
+	if err := store.LogPending(t.Context(), lifecyclePending("older", expires)); err != nil {
+		t.Fatal(err)
+	}
+	for range maxPendingRecords + 1 {
+		id := newApprovalID()
+		if err := store.LogPending(t.Context(), lifecyclePending(id, expires)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DecidePending(t.Context(), id, ApprovalDecision{Status: ApprovalDenied, Actor: "reviewer"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls, err := store.PendingCalls(t.Context())
+	if err != nil || len(calls) != maxPendingRecords+1 || calls[len(calls)-1].ID != "older" {
+		t.Fatalf("live call fell out of history: count %d, error %v", len(calls), err)
+	}
+}
+
 func TestFileStoreApprovalDecisionIsConditionalAndIdempotent(t *testing.T) {
 	s := lifecycleFileStore(t)
 	if err := s.LogPending(context.Background(), lifecyclePending("cas", time.Now().Add(time.Minute))); err != nil {

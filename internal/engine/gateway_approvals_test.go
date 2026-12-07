@@ -12,6 +12,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+	"github.com/mark3labs/mcp-go/server/servertest"
 )
 
 // ---- read-only heuristic ----
@@ -135,7 +136,7 @@ func newApprovalTestGateway(t *testing.T) (*Gateway, *int32) {
 		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return mcp.NewToolResultText("got-upstream"), nil
 		})
-	ts := server.NewTestStreamableHTTPServer(up)
+	ts := servertest.NewTestStreamableHTTPServer(up)
 	t.Cleanup(ts.Close)
 
 	fs, err := LoadFileStore(filepath.Join(t.TempDir(), "accounts.json"))
@@ -164,7 +165,7 @@ func newApprovalTestGateway(t *testing.T) (*Gateway, *int32) {
 
 // callConnectorTool sends a tools/call to the connector's MCP server and
 // returns the raw JSON of the JSON-RPC response (string-matched by callers).
-func callConnectorTool(t *testing.T, g *Gateway, slug, tool string) string {
+func callConnectorTool(t *testing.T, g *Gateway, slug, tool string, nonce ...string) string {
 	t.Helper()
 	g.mu.Lock()
 	cs, ok := g.connectors[slug]
@@ -172,10 +173,11 @@ func callConnectorTool(t *testing.T, g *Gateway, slug, tool string) string {
 	if !ok {
 		t.Fatalf("connector %q has no server", slug)
 	}
-	req, _ := json.Marshal(map[string]any{
-		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-		"params": map[string]any{"name": tool, "arguments": map[string]any{"key": "val"}},
-	})
+	params := map[string]any{"name": tool, "arguments": map[string]any{"key": "val"}}
+	if len(nonce) > 0 {
+		params["_meta"] = map[string]string{"io.synaxis/approval-nonce": nonce[0]}
+	}
+	req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
 	resp := cs.mcp.HandleMessage(context.Background(), req)
 	out, err := json.Marshal(resp)
 	if err != nil {
@@ -272,10 +274,14 @@ func approvalRecord(t *testing.T, g *Gateway, id string) PendingCall {
 func TestApprovalApprovePathDispatchesUpstream(t *testing.T) {
 	g, saves := newApprovalTestGateway(t)
 	done := make(chan string, 1)
-	go func() { done <- callConnectorTool(t, g, "work", "linear__save_issue") }()
+	nonce := strings.Repeat("a", 64)
+	go func() { done <- callConnectorTool(t, g, "work", "linear__save_issue", nonce) }()
 
 	id := waitPendingID(t, g)
 	rec := approvalRecord(t, g, id)
+	if rec.ApprovalRef != approvalReference("mcp", nonce) {
+		t.Fatalf("parked request did not match the originating MCP invocation")
+	}
 	if rec.Connector != "work" || rec.Account != "linear" || rec.Tool != "save_issue" {
 		t.Fatalf("pending record = %+v, want work/linear/save_issue", rec)
 	}
@@ -593,7 +599,6 @@ func TestDecideValidation(t *testing.T) {
 		t.Fatal("an invalid status must error")
 	}
 }
-
 
 // failingTerminalStore fails the conditional terminal transition, simulating a
 // store that is unavailable exactly when a parked call reaches its deadline.

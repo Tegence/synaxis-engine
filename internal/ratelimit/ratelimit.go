@@ -1,7 +1,13 @@
 // Package ratelimit provides a small process-local sliding-window limiter for
-// the engine's password-gated surfaces (console login, OAuth consent). The
-// engine is documented as single-replica, so a process-local limiter is
-// sufficient; if multi-replica engines ever ship, this must be revisited.
+// the engine's password-gated surfaces (console login, OAuth consent).
+//
+// It stays process-local on purpose, including on a multi-instance Engine:
+// each replica enforces the limit on its own, so the effective bound is the
+// limit times the replica count (still a hard cap on online guessing, and
+// backoff only). Hosted Engines do not serve either surface — sign-in and
+// consent go through Platform — and a shared limiter would put a database
+// write in front of every login attempt. Revisit only if a self-hosted
+// deployment runs many replicas behind a password.
 //
 // Denial is backoff-by-429 only, never a hard lockout: the engine is
 // single-user by design (one shared password) and the legitimate administrator

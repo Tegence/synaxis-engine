@@ -392,46 +392,98 @@ WHERE version.artifact_id=$1 AND version.id=$2 AND version.format=$3`, artifactI
 // on every row an UPDATE writes, so rewriting an already encrypted newer blob
 // unchanged would stop the previous release from starting.
 func (s *PgStore) encryptExistingLibraryArtifactMedia(ctx context.Context) error {
-	rows, err := s.pool.Query(ctx, `SELECT artifact_version_id,alt_text,encrypted_data FROM narthex_library_artifact_media_blobs ORDER BY artifact_version_id`)
-	if err != nil {
-		return fmt.Errorf("list library artifact media for encryption migration: %w", err)
+	if err := s.verifyCipherCanaryText(ctx, "narthex_library_artifact_media_blobs", "alt_text"); err != nil {
+		return err
 	}
-	type payload struct {
-		versionID string
-		altText   string
-		data      []byte
+	var sampleBlob []byte
+	err := s.pool.QueryRow(
+		ctx,
+		`SELECT encrypted_data FROM narthex_library_artifact_media_blobs WHERE octet_length(encrypted_data) > 0 AND substr(encrypted_data, 1, $1) = $2 LIMIT 1`,
+		len(encBytesPrefix),
+		encBytesPrefix,
+	).Scan(&sampleBlob)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("verify library artifact media encryption key: %w", err)
 	}
-	var payloads []payload
-	for rows.Next() {
-		var item payload
-		if err := rows.Scan(&item.versionID, &item.altText, &item.data); err != nil {
+	if err == nil {
+		if _, decErr := s.decBytes(sampleBlob); decErr != nil {
+			return fmt.Errorf("verify library artifact media encryption key: %w", decErr)
+		}
+	}
+
+	const mediaBatchSize = 100
+	var cursor string
+	hasCursor := false
+	for {
+		var (
+			rows pgx.Rows
+			qerr error
+		)
+		if hasCursor {
+			rows, qerr = s.pool.Query(
+				ctx,
+				`SELECT artifact_version_id,alt_text,encrypted_data FROM narthex_library_artifact_media_blobs
+				 WHERE artifact_version_id > $1
+				   AND ((alt_text <> '' AND alt_text NOT LIKE 'enc:v1:%') OR (octet_length(encrypted_data) > 0 AND substr(encrypted_data, 1, $2) <> $3))
+				 ORDER BY artifact_version_id LIMIT $4`,
+				cursor, len(encBytesPrefix), encBytesPrefix, mediaBatchSize,
+			)
+		} else {
+			rows, qerr = s.pool.Query(
+				ctx,
+				`SELECT artifact_version_id,alt_text,encrypted_data FROM narthex_library_artifact_media_blobs
+				 WHERE (alt_text <> '' AND alt_text NOT LIKE 'enc:v1:%') OR (octet_length(encrypted_data) > 0 AND substr(encrypted_data, 1, $1) <> $2)
+				 ORDER BY artifact_version_id LIMIT $3`,
+				len(encBytesPrefix), encBytesPrefix, mediaBatchSize,
+			)
+		}
+		if qerr != nil {
+			return fmt.Errorf("list library artifact media for encryption migration: %w", qerr)
+		}
+		type payload struct {
+			versionID string
+			altText   string
+			data      []byte
+		}
+		var payloads []payload
+		for rows.Next() {
+			var item payload
+			if err := rows.Scan(&item.versionID, &item.altText, &item.data); err != nil {
+				rows.Close()
+				return fmt.Errorf("read library artifact media for encryption migration: %w", err)
+			}
+			payloads = append(payloads, item)
+		}
+		if err := rows.Err(); err != nil {
 			rows.Close()
-			return fmt.Errorf("read library artifact media for encryption migration: %w", err)
+			return fmt.Errorf("iterate library artifact media for encryption migration: %w", err)
 		}
-		payloads = append(payloads, item)
-	}
-	if err := rows.Err(); err != nil {
 		rows.Close()
-		return fmt.Errorf("iterate library artifact media for encryption migration: %w", err)
+		if len(payloads) == 0 {
+			return nil
+		}
+		for _, item := range payloads {
+			// Encrypting authenticates stored ciphertext under the configured key
+			// and returns it unchanged, and encrypts legacy plaintext.
+			encryptedAltText, err := s.enc(item.altText)
+			if err != nil {
+				return fmt.Errorf("encrypt library artifact media %q alt text: %w", item.versionID, err)
+			}
+			encryptedData, err := s.encBytes(item.data)
+			if err != nil {
+				return fmt.Errorf("encrypt library artifact media %q bytes: %w", item.versionID, err)
+			}
+			if encryptedAltText == item.altText && bytes.Equal(encryptedData, item.data) {
+				continue
+			}
+			if _, err := s.pool.Exec(ctx, `UPDATE narthex_library_artifact_media_blobs SET alt_text=$2,encrypted_data=$3 WHERE artifact_version_id=$1`, item.versionID, encryptedAltText, encryptedData); err != nil {
+				return fmt.Errorf("write encrypted library artifact media %q: %w", item.versionID, err)
+			}
+		}
+		if len(payloads) < mediaBatchSize {
+			return nil
+		}
+		cursor = payloads[len(payloads)-1].versionID
+		hasCursor = true
 	}
-	rows.Close()
-	for _, item := range payloads {
-		// Encrypting authenticates stored ciphertext under the configured key
-		// and returns it unchanged, and encrypts legacy plaintext.
-		encryptedAltText, err := s.enc(item.altText)
-		if err != nil {
-			return fmt.Errorf("encrypt library artifact media %q alt text: %w", item.versionID, err)
-		}
-		encryptedData, err := s.encBytes(item.data)
-		if err != nil {
-			return fmt.Errorf("encrypt library artifact media %q bytes: %w", item.versionID, err)
-		}
-		if encryptedAltText == item.altText && bytes.Equal(encryptedData, item.data) {
-			continue
-		}
-		if _, err := s.pool.Exec(ctx, `UPDATE narthex_library_artifact_media_blobs SET alt_text=$2,encrypted_data=$3 WHERE artifact_version_id=$1`, item.versionID, encryptedAltText, encryptedData); err != nil {
-			return fmt.Errorf("write encrypted library artifact media %q: %w", item.versionID, err)
-		}
-	}
-	return nil
 }

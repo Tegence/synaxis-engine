@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -12,14 +13,17 @@ import (
 // Claude actually did end to end". Args/Result are the (optional, size-capped)
 // recorded payloads: list reads return them EMPTY; only CallDetail carries them.
 type CallRecord struct {
-	ID        int64     `json:"id"`
-	TS        time.Time `json:"ts"`
-	Account   string    `json:"account"`
-	Tool      string    `json:"tool"`
-	OK        bool      `json:"ok"`
-	Ms        int64     `json:"ms"`
-	Error     string    `json:"error,omitempty"`
-	Connector string    `json:"connector,omitempty"` // "" = default /mcp endpoint
+	CallerSubject        string    `json:"-"`
+	AccountIncarnationID string    `json:"-"`
+	AccountOwnerSubject  string    `json:"-"`
+	ID                   int64     `json:"id"`
+	TS                   time.Time `json:"ts"`
+	Account              string    `json:"account"`
+	Tool                 string    `json:"tool"`
+	OK                   bool      `json:"ok"`
+	Ms                   int64     `json:"ms"`
+	Error                string    `json:"error,omitempty"`
+	Connector            string    `json:"connector,omitempty"` // "" = default /mcp endpoint
 	// EndpointKind and EndpointGeneration bind a connector-attributed audit
 	// row to the exact endpoint incarnation that accepted the call. Replay
 	// rejects legacy/mismatched identity rather than following a reused slug.
@@ -34,6 +38,15 @@ type CallRecord struct {
 	// so unlike Args/Result it IS included in list reads — the Activity UI
 	// chips on it. Empty = no guardrail fired (or raw /mcp endpoint).
 	Guard string `json:"guard,omitempty"`
+
+	// RedactedPatterns maps each matched connector redaction pattern string to
+	// the number of replacements performed on this call's result. Empty when no
+	// redaction rule fired or for legacy rows recorded before per-rule tracking.
+	RedactedPatterns map[string]int `json:"redactedPatterns,omitempty"`
+
+	// FlaggedSpans lists matched prompt-injection trigger substrings extracted on
+	// CallDetail reads so incident triage can highlight them inline.
+	FlaggedSpans []string `json:"flaggedSpans,omitempty"`
 
 	// Triage records the operator's durable disposition for a flagged result:
 	// "blocked", "approval_required", or "false_positive". Empty means the
@@ -110,6 +123,13 @@ type ring struct {
 	nextID int64 // synthetic incrementing ID for CallDetail lookups
 }
 
+func cloneRedactedPatterns(m map[string]int) map[string]int {
+	if len(m) == 0 {
+		return nil
+	}
+	return maps.Clone(m)
+}
+
 func (r *ring) LogCall(rec CallRecord) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -124,6 +144,7 @@ func (r *ring) LogCall(rec CallRecord) {
 	rec.Error = clampErr(rec.Error)
 	rec.Args = clampPayload(rec.Args, maxPayloadBytes)
 	rec.Result = clampPayload(rec.Result, maxPayloadBytes)
+	rec.RedactedPatterns = cloneRedactedPatterns(rec.RedactedPatterns)
 	r.buf = append(r.buf, rec)
 	if len(r.buf) > r.cap {
 		r.buf = r.buf[len(r.buf)-r.cap:]
@@ -137,6 +158,7 @@ func (r *ring) RecentCalls(_ context.Context, limit int) ([]CallRecord, error) {
 	for i := len(r.buf) - 1; i >= 0 && len(out) < limit; i-- {
 		c := r.buf[i]
 		c.Args, c.Result = "", "" // summary only — payloads live behind CallDetail
+		c.RedactedPatterns = cloneRedactedPatterns(c.RedactedPatterns)
 		out = append(out, c)
 	}
 	return out, nil
@@ -164,6 +186,7 @@ func (r *ring) RecentCallsBefore(_ context.Context, beforeTS time.Time, beforeID
 			continue
 		}
 		c.Args, c.Result = "", "" // summary only — payloads live behind CallDetail
+		c.RedactedPatterns = cloneRedactedPatterns(c.RedactedPatterns)
 		out = append(out, c)
 	}
 	return out, nil
@@ -174,7 +197,9 @@ func (r *ring) CallDetail(_ context.Context, id int64) (CallRecord, bool, error)
 	defer r.mu.Unlock()
 	for i := len(r.buf) - 1; i >= 0; i-- {
 		if r.buf[i].ID == id {
-			return r.buf[i], true, nil
+			c := r.buf[i]
+			c.RedactedPatterns = cloneRedactedPatterns(c.RedactedPatterns)
+			return c, true, nil
 		}
 	}
 	return CallRecord{}, false, nil

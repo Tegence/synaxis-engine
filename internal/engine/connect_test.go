@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 
 	"narthex/backend/internal/upstreamoauth"
 )
@@ -200,7 +202,7 @@ func TestFinishConnectMergesOAuthIntoCurrentAccountAfterMetadataAndPolicyEdits(t
 	}
 
 	c := NewConnector(g.store, g)
-	c.pend["state"] = &pendingConnect{
+	if err := c.putPending(context.Background(), "state", &pendingConnect{
 		name: account.Name, label: account.Label, group: account.Group,
 		url: "https://MCP.Example.com:443", clientID: "new-client", clientSecret: "new-secret",
 		verifier: "verifier", scope: "read write",
@@ -209,6 +211,8 @@ func TestFinishConnectMergesOAuthIntoCurrentAccountAfterMetadataAndPolicyEdits(t
 		},
 		redirectURI: "https://console.example.com/callback", created: time.Now(), accountExisted: true,
 		accountPrecondition: oauthCompletionPreconditionForAccount(currentAccount),
+	}); err != nil {
+		t.Fatal(err)
 	}
 	c.exchange = func(context.Context, *upstreamoauth.Metadata, string, string, string, string, string) (*upstreamoauth.Tokens, error) {
 		// The user relabels and tightens the account while consent is open.
@@ -323,11 +327,13 @@ func TestFinishConnectRejectsDeletedOrRetargetedAccount(t *testing.T) {
 				t.Fatalf("seed account: %v", err)
 			}
 			c := NewConnector(g.store, g)
-			c.pend["state"] = &pendingConnect{
+			if err := c.putPending(context.Background(), "state", &pendingConnect{
 				name: "notion", url: a.URL, clientID: "new-client", verifier: "verifier",
 				meta:        &upstreamoauth.Metadata{TokenEndpoint: "https://auth.example/token"},
 				redirectURI: "https://console.example/callback", created: time.Now(), accountExisted: true,
 				accountPrecondition: oauthCompletionPreconditionForAccount(a),
+			}); err != nil {
+				t.Fatal(err)
 			}
 			c.exchange = func(context.Context, *upstreamoauth.Metadata, string, string, string, string, string) (*upstreamoauth.Tokens, error) {
 				if err := tc.mutate(ctx, g); err != nil {
@@ -360,11 +366,13 @@ func TestFinishConnectRejectsReplacementAfterCredentialsPersistBeforeLiveAggrega
 	account, _ = g.store.Account(account.Name)
 
 	c := NewConnector(g.store, g)
-	c.pend["state"] = &pendingConnect{
+	if err := c.putPending(context.Background(), "state", &pendingConnect{
 		name: account.Name, url: account.URL, clientID: "new-client", verifier: "verifier",
 		meta:        &upstreamoauth.Metadata{TokenEndpoint: "https://auth.example/token"},
 		redirectURI: "https://console.example/callback", created: time.Now(), accountExisted: true,
 		accountPrecondition: oauthCompletionPreconditionForAccount(account),
+	}); err != nil {
+		t.Fatal(err)
 	}
 	c.exchange = func(context.Context, *upstreamoauth.Metadata, string, string, string, string, string) (*upstreamoauth.Tokens, error) {
 		return &upstreamoauth.Tokens{AccessToken: "new-access", RefreshToken: "new-refresh"}, nil
@@ -399,11 +407,13 @@ func TestFinishConnectCreatesLegacyAbsentAccountWithoutOverwritingRace(t *testin
 	g := newConnectorTestGateway(t, map[string][]string{})
 	c := NewConnector(g.store, g)
 	seed := func(state string) {
-		c.pend[state] = &pendingConnect{
+		if err := c.putPending(context.Background(), state, &pendingConnect{
 			name: "legacy", label: "Legacy", group: "Imported", url: "https://mcp.example/mcp",
 			clientID: "client", verifier: "verifier",
 			meta:        &upstreamoauth.Metadata{TokenEndpoint: "https://auth.example/token"},
 			redirectURI: "https://console.example/callback", created: time.Now(), accountExisted: false,
+		}); err != nil {
+			t.Fatal(err)
 		}
 	}
 	c.exchange = func(context.Context, *upstreamoauth.Metadata, string, string, string, string, string) (*upstreamoauth.Tokens, error) {
@@ -429,11 +439,13 @@ func TestFinishConnectCreatesLegacyAbsentAccountWithoutOverwritingRace(t *testin
 func TestFinishConnectRejectsExpiredStateBeforeTokenExchange(t *testing.T) {
 	g := newConnectorTestGateway(t, map[string][]string{})
 	c := NewConnector(g.store, g)
-	c.pend["expired"] = &pendingConnect{
+	if err := c.putPending(context.Background(), "expired", &pendingConnect{
 		name: "notion", url: "https://mcp.example/mcp", clientID: "client", verifier: "verifier",
 		meta:        &upstreamoauth.Metadata{TokenEndpoint: "https://auth.example/token"},
 		redirectURI: "https://console.example/callback",
 		created:     time.Now().Add(-pendingConnectTTL - time.Second),
+	}); err != nil {
+		t.Fatal(err)
 	}
 	exchanged := false
 	c.exchange = func(context.Context, *upstreamoauth.Metadata, string, string, string, string, string) (*upstreamoauth.Tokens, error) {
@@ -481,5 +493,73 @@ func TestCompleteOAuthRefreshTokenFollowsClientBinding(t *testing.T) {
 				t.Fatalf("refresh token = %q, want %q", got.RefreshToken, tc.wantRefresh)
 			}
 		})
+	}
+}
+
+func TestConnectorPersistsPendingStateAcrossRestart(t *testing.T) {
+	ctx := context.Background()
+	storePath := filepath.Join(t.TempDir(), "accounts.json")
+	store1, err := LoadFileStore(storePath)
+	if err != nil {
+		t.Fatalf("LoadFileStore: %v", err)
+	}
+	gw1 := NewGateway(store1, server.NewMCPServer("test", "0.0.0", server.WithToolCapabilities(true)))
+	c1 := NewConnector(store1, gw1)
+
+	const state = "raw-oauth-state-token"
+	if err := c1.putPending(ctx, state, &pendingConnect{
+		name:        "notion",
+		label:       "Notion",
+		group:       "General",
+		url:         "https://mcp.example/mcp",
+		clientID:    "client-1",
+		verifier:    "pkce-verifier",
+		meta:        &upstreamoauth.Metadata{TokenEndpoint: "https://auth.example/token"},
+		redirectURI: "https://console.example/callback",
+		created:     time.Now(),
+	}); err != nil {
+		t.Fatalf("putPending: %v", err)
+	}
+
+	// Reload from disk into a fresh Connector instance (simulating restart or second replica).
+	store2, err := LoadFileStore(storePath)
+	if err != nil {
+		t.Fatalf("reload LoadFileStore: %v", err)
+	}
+	gw2 := NewGateway(store2, server.NewMCPServer("test", "0.0.0", server.WithToolCapabilities(true)))
+	gw2.listTools = func(context.Context, Account) ([]mcp.Tool, error) {
+		return []mcp.Tool{mcp.NewTool("search", mcp.WithDescription("Search"))}, nil
+	}
+	c2 := NewConnector(store2, gw2)
+	c2.exchange = func(context.Context, *upstreamoauth.Metadata, string, string, string, string, string) (*upstreamoauth.Tokens, error) {
+		return &upstreamoauth.Tokens{AccessToken: "fresh-access"}, nil
+	}
+
+	name, _, err := c2.FinishConnect(ctx, state, "auth-code")
+	if err != nil {
+		t.Fatalf("FinishConnect on reloaded store: %v", err)
+	}
+	if name != "notion" {
+		t.Fatalf("FinishConnect name = %q, want notion", name)
+	}
+	// Replaying the same state must fail (single-use).
+	if _, _, err := c2.FinishConnect(ctx, state, "auth-code"); err == nil {
+		t.Fatal("replayed state succeeded, want single-use rejection")
+	}
+
+	// Expired pending state must be rejected before token exchange.
+	if err := c2.putPending(ctx, "expired-state", &pendingConnect{
+		name:        "notion",
+		url:         "https://mcp.example/mcp",
+		clientID:    "client-1",
+		verifier:    "pkce-verifier",
+		meta:        &upstreamoauth.Metadata{TokenEndpoint: "https://auth.example/token"},
+		redirectURI: "https://console.example/callback",
+		created:     time.Now().Add(-20 * time.Minute),
+	}); err != nil {
+		t.Fatalf("putPending expired: %v", err)
+	}
+	if _, _, err := c2.FinishConnect(ctx, "expired-state", "auth-code"); err == nil {
+		t.Fatal("expired state succeeded, want rejection")
 	}
 }

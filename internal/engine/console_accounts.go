@@ -228,12 +228,9 @@ func (c *ConsoleAPI) handleServers(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		accts := c.readableAccounts(r.Context(), actor, c.store.Accounts())
-		out := make([]serverDTO, 0, len(accts))
-		for _, a := range accts {
-			out = append(out, toDTO(a))
-		}
-		writeJSON(w, http.StatusOK, out)
+		namespaces := newNamespaceCache()
+		accts := c.readableAccountsCached(r.Context(), actor, namespaces, c.store.Accounts())
+		writeJSON(w, http.StatusOK, c.serverDTOs(r.Context(), actor, namespaces, accts))
 	case http.MethodPost:
 		c.create(w, r, actor)
 	default:
@@ -300,9 +297,11 @@ func (c *ConsoleAPI) create(w http.ResponseWriter, r *http.Request, actor Platfo
 		Transport             string           `json:"transport"`
 		URL                   string           `json:"url"`
 		BearerToken           string           `json:"bearerToken"`
-		// OAuth app credentials are accepted only on account creation so the
-		// Engine holds the static-client configuration before browser consent.
-		// They are intentionally omitted from serverDTO and every response.
+		// OAuth app credentials are accepted here so the Engine holds the
+		// static-client configuration before browser consent; handleConnect
+		// replaces them. No response ever includes the secret: serverDTO
+		// reports only that one is set, and only to
+		// an actor who may manage the connection.
 		OAuthClientID     string `json:"oauthClientId"`
 		OAuthClientSecret string `json:"oauthClientSecret"`
 		OAuthScope        string `json:"oauthScope"`
@@ -489,7 +488,7 @@ func (c *ConsoleAPI) create(w http.ResponseWriter, r *http.Request, actor Platfo
 	if a.AuthMode == "token" {
 		_, _ = c.gw.AddAccount(r.Context(), name) // aggregate immediately; tools appear live
 	}
-	writeJSON(w, http.StatusCreated, toDTO(created))
+	writeJSON(w, http.StatusCreated, c.serverDTO(r.Context(), actor, created))
 }
 
 func (c *ConsoleAPI) handleServerByID(w http.ResponseWriter, r *http.Request) {
@@ -714,7 +713,7 @@ func (c *ConsoleAPI) update(w http.ResponseWriter, r *http.Request, a Account, a
 	if persisted, found := c.store.Account(a.Name); found {
 		a = persisted
 	}
-	writeJSON(w, http.StatusOK, toDTO(a))
+	writeJSON(w, http.StatusOK, c.serverDTO(r.Context(), actor, a))
 }
 
 func (c *ConsoleAPI) handleConnect(w http.ResponseWriter, r *http.Request) {
@@ -859,5 +858,5 @@ func (c *ConsoleAPI) handleToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = c.gw.ReplaceAccount(r.Context(), updated.Name)
-	writeJSON(w, http.StatusOK, toDTO(updated))
+	writeJSON(w, http.StatusOK, c.serverDTO(r.Context(), actor, updated))
 }

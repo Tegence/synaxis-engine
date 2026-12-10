@@ -263,8 +263,51 @@ type serverDTO struct {
 	// CallerDelegated marks a caller-delegated account (approvals happen at
 	// its upstream); the same block as the control-v1 connection DTO.
 	CallerDelegated *callerDelegatedDTO `json:"callerDelegated,omitempty"`
+	// OAuthApp is present when the connection signs in with its own
+	// pre-registered OAuth app, whose credentials POST .../connect can replace.
+	// Only serverDTOs sets it, and only for an actor who may do that.
+	OAuthApp *oauthAppDTO `json:"oauthApp,omitempty"`
 }
 
+// oauthAppDTO is the secret-free projection of a pre-registered OAuth app.
+// The client secret is reported only as set.
+type oauthAppDTO struct {
+	ClientID        string `json:"clientId"`
+	Scope           string `json:"scope"`
+	ClientSecretSet bool   `json:"clientSecretSet"`
+}
+
+func newOAuthAppDTO(a Account) *oauthAppDTO {
+	if a.AuthMode != "oauth" || !hasStaticOAuthApp(a) {
+		return nil
+	}
+	return &oauthAppDTO{ClientID: a.ClientID, Scope: a.Scope, ClientSecretSet: a.ClientSecret != ""}
+}
+
+// serverDTOs projects accounts for one actor. Every console response that
+// returns a connection goes through it, so oauthApp reaches only an actor who
+// may manage that connection: the boundary handleConnect enforces. namespaces
+// carries ownership lookups the caller already made.
+func (c *ConsoleAPI) serverDTOs(ctx context.Context, actor PlatformActor, namespaces *namespaceCache, accounts []Account) []serverDTO {
+	if !connectionNamespaceAdministrator(actor) {
+		c.loadOwnershipNamespaces(ctx, namespaces, accounts)
+	}
+	out := make([]serverDTO, 0, len(accounts))
+	for _, a := range accounts {
+		dto := toDTO(a)
+		if canManageAccountPreloaded(actor, a, namespaces.byID) {
+			dto.OAuthApp = newOAuthAppDTO(a)
+		}
+		out = append(out, dto)
+	}
+	return out
+}
+
+func (c *ConsoleAPI) serverDTO(ctx context.Context, actor PlatformActor, a Account) serverDTO {
+	return c.serverDTOs(ctx, actor, newNamespaceCache(), []Account{a})[0]
+}
+
+// toDTO is the part of the projection that does not depend on the actor.
 func toDTO(a Account) serverDTO {
 	display := a.Label
 	if display == "" {

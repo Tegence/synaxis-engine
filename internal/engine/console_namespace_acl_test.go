@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -657,5 +658,66 @@ func TestHostedOperatorActivityListBatchesVisibilityChecks(t *testing.T) {
 	}
 	if !bytes.Equal(response.Body.Bytes(), wantBody.Bytes()) {
 		t.Fatalf("batched activity response differs from per-row behavior:\n got: %s\nwant: %s", response.Body, wantBody.String())
+	}
+}
+
+// The OAuth app is reported only to an actor who may replace it, and its
+// secret to nobody.
+func TestOAuthAppIsReportedOnlyToConnectionManagers(t *testing.T) {
+	const secret = "never-echo-this-secret"
+	mux, store, gateway, key, now, team, private := hostedNamespaceConsole(t)
+	ctx := context.Background()
+	var accounts []Account
+	for name, namespace := range map[string]ConnectionNamespace{"team_slack": team, "private_slack": private} {
+		if err := store.Create(ctx, Account{
+			Name: name, Label: name, Group: namespace.Label, URL: "https://" + namespace.Slug + ".example/mcp", AuthMode: "oauth",
+			ClientID: "app-" + name, ClientSecret: secret, Scope: "read",
+			ConnectionNamespaceID: namespace.ID, ConnectionScope: ConnectionScopeShared,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		account, _ := store.Account(name)
+		accounts = append(accounts, account)
+	}
+	api := NewConsoleAPI(store, gateway, nil, "pw", "test-secret", "https://engine.example", "http://localhost:3000", "")
+	for _, tc := range []struct {
+		user, role string
+		want       map[string]bool
+	}{
+		{"usr_owner", "owner", map[string]bool{"team_slack": true, "private_slack": true}},
+		{"usr_operator", "operator", map[string]bool{"team_slack": true}},
+		{"usr_other", "operator", nil},
+		{"usr_operator", "viewer", nil},
+	} {
+		t.Run(tc.role+"/"+tc.user, func(t *testing.T) {
+			dtos := api.serverDTOs(ctx, PlatformActor{UserID: tc.user, Role: tc.role}, newNamespaceCache(), accounts)
+			if len(dtos) != 2 {
+				t.Fatalf("projected %d accounts, want 2", len(dtos))
+			}
+			for _, dto := range dtos {
+				if got := dto.OAuthApp != nil; got != tc.want[dto.UUID] {
+					t.Errorf("%s oauthApp present = %v, want %v", dto.UUID, got, tc.want[dto.UUID])
+				}
+			}
+			body, err := json.Marshal(dtos)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(body), secret) {
+				t.Fatal("projection exposed the client secret")
+			}
+			response := hostedNamespaceRequest(t, mux, key, now, tc.user, tc.role, http.MethodGet, "/api/servers", "")
+			if strings.Contains(response.Body.String(), secret) {
+				t.Fatal("GET /api/servers exposed the client secret")
+			}
+			if got := strings.Count(response.Body.String(), `"oauthApp"`); got != len(tc.want) {
+				t.Fatalf("GET /api/servers reported %d OAuth apps, want %d: %s", got, len(tc.want), response.Body)
+			}
+			// An edit (here an empty one) returns the same projection to a manager.
+			response = hostedNamespaceRequest(t, mux, key, now, tc.user, tc.role, http.MethodPatch, "/api/servers/team_slack", `{}`)
+			if got := strings.Contains(response.Body.String(), `"oauthApp"`); got != tc.want["team_slack"] || strings.Contains(response.Body.String(), secret) {
+				t.Fatalf("PATCH = %d, reported OAuth app = %v, want %v (and never the secret)", response.Code, got, tc.want["team_slack"])
+			}
+		})
 	}
 }

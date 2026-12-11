@@ -1,6 +1,6 @@
 # Build the Narthex engine (cmd/engine) — MCP gateway + OAuth AS + console API.
 # Match the patched toolchain verified by local CI and go.mod.
-FROM golang:1.26.11-bookworm AS build
+FROM golang:1.26.12-bookworm AS build
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download

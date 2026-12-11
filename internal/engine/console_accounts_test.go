@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -81,6 +82,11 @@ func TestCreateAccountPersistsStaticOAuthConfigurationBeforeAuthorization(t *tes
 		}
 	}
 
+	app, _ := got["oauthApp"].(map[string]any)
+	if len(app) != 3 || app["clientId"] != "gmail-client-id" || app["scope"] != scope || app["clientSecretSet"] != true {
+		t.Fatalf("create DTO oauthApp = %v, want the client ID, scope and only that a secret is set", got["oauthApp"])
+	}
+
 	account, found := gateway.store.Account("operations_gmail")
 	if !found {
 		t.Fatal("created static OAuth account was not persisted")
@@ -96,6 +102,26 @@ func TestCreateAccountPersistsStaticOAuthConfigurationBeforeAuthorization(t *tes
 	}
 	if retry.AuthorizationExtras["access_type"] != "offline" || retry.AuthorizationExtras["prompt"] != "consent" {
 		t.Fatalf("Gmail retry did not derive durable authorization extras: %+v", retry.AuthorizationExtras)
+	}
+}
+
+// Web offers "Update app credentials" only where oauthApp is present.
+func TestOAuthAppDTOReportsOnlyPreRegisteredApps(t *testing.T) {
+	for name, tc := range map[string]struct {
+		account Account
+		want    *oauthAppDTO
+	}{
+		"dynamic registration": {Account{AuthMode: "oauth", ClientID: "dcr", ClientSecret: "s"}, nil},
+		"not connected yet":    {Account{AuthMode: "oauth"}, nil},
+		"token":                {Account{AuthMode: "token", ClientID: "id", Scope: "read"}, nil},
+		"public client":        {Account{AuthMode: "oauth", ClientID: "id", Scope: "read"}, &oauthAppDTO{ClientID: "id", Scope: "read"}},
+		"confidential client":  {Account{AuthMode: "oauth", ClientID: "id", ClientSecret: "s", Scope: "read"}, &oauthAppDTO{ClientID: "id", Scope: "read", ClientSecretSet: true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := newOAuthAppDTO(tc.account); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("oauthApp = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 

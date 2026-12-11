@@ -187,13 +187,16 @@ func (c *ConsoleAPI) loadOwnershipNamespaces(ctx context.Context, cache *namespa
 // with one lookup per distinct ownership namespace instead of one per
 // account — and none at all for an administrator.
 func (c *ConsoleAPI) readableAccounts(ctx context.Context, actor PlatformActor, accounts []Account) []Account {
+	return c.readableAccountsCached(ctx, actor, newNamespaceCache(), accounts)
+}
+
+func (c *ConsoleAPI) readableAccountsCached(ctx context.Context, actor PlatformActor, namespaces *namespaceCache, accounts []Account) []Account {
 	if connectionNamespaceAdministrator(actor) {
 		return accounts
 	}
 	if actor.Role != "operator" {
 		return []Account{}
 	}
-	namespaces := newNamespaceCache()
 	c.loadOwnershipNamespaces(ctx, namespaces, accounts)
 	out := make([]Account, 0, len(accounts))
 	for _, a := range accounts {

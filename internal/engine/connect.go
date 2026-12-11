@@ -64,6 +64,12 @@ type StaticCreds struct {
 const gmailMCPURL = "https://gmailmcp.googleapis.com/mcp/v1"
 const slackMCPURL = "https://mcp.slack.com/mcp"
 
+// hasStaticOAuthApp reports whether an account holds a pre-registered OAuth
+// client. A dynamically registered client is stored without a scope.
+func hasStaticOAuthApp(a Account) bool {
+	return a.ClientID != "" && a.Scope != ""
+}
+
 // effectiveStaticCreds preserves a pre-registered OAuth client across a
 // reauthorization. Static-client accounts persist their client ID, optional
 // secret, and requested scope after the first successful flow; reusing those
@@ -74,7 +80,7 @@ const slackMCPURL = "https://mcp.slack.com/mcp"
 // They are intentionally derived only for its first-party MCP URL rather than
 // persisted in the account record, so no new credential schema is needed.
 func effectiveStaticCreds(requested *StaticCreds, existing Account, accountExisted bool, upstreamURL string) *StaticCreds {
-	if requested == nil && accountExisted && existing.ClientID != "" && existing.Scope != "" {
+	if requested == nil && accountExisted && hasStaticOAuthApp(existing) {
 		requested = &StaticCreds{
 			ClientID:     existing.ClientID,
 			ClientSecret: existing.ClientSecret,

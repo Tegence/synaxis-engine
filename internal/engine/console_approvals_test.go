@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -32,6 +33,11 @@ func seedPending(t *testing.T, g *Gateway, id, connector, account, tool string) 
 func TestApprovalAPIListAndDecide(t *testing.T) {
 	mux, tok, g := newConnectorConsole(t, map[string][]string{"linear": {"get_issue", "save_issue"}})
 
+	named, _ := g.store.Account("linear")
+	named.Label = "Lagos Linear"
+	if err := g.store.Upsert(t.Context(), named); err != nil {
+		t.Fatal(err)
+	}
 	seedPending(t, g, "ap1", "eng", "linear", "save_issue")
 	seedPending(t, g, "ap2", "eng", "linear", "save_issue")
 
@@ -49,6 +55,9 @@ func TestApprovalAPIListAndDecide(t *testing.T) {
 	}
 	if list[0].Status != "pending" || list[1].Args["n"] != "1" {
 		t.Fatalf("record fields wrong: %+v", list)
+	}
+	if list[0].AccountName != "Lagos Linear" {
+		t.Fatalf("connection name = %q", list[0].AccountName)
 	}
 
 	// APPROVE ap1 — happy path.
@@ -271,5 +280,36 @@ func TestServerPatchReadOnly(t *testing.T) {
 	rec, got = doJSON(t, mux, tok, http.MethodPatch, "/api/servers/linear", `{"displayName":"Linear RO","readOnly":true}`)
 	if rec.Code != http.StatusOK || got["displayName"] != "Linear RO" || got["readOnly"] != true {
 		t.Fatalf("combined PATCH = %d %v", rec.Code, got)
+	}
+}
+
+func TestApprovalAPIPublicPrefixAndValidation(t *testing.T) {
+	mux, tok, g := newConnectorConsole(t, map[string][]string{"linear": {"save_issue"}})
+	seedPending(t, g, "pub1", "eng", "linear", "save_issue")
+	seedPending(t, g, "pub2", "eng", "linear", "save_issue")
+
+	// Unknown JSON fields are rejected with 400.
+	rec, _ := doJSON(t, mux, tok, http.MethodPost, "/api/approvals/prk_pub1/approve", `{"note":"ok","extra":true}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown field = %d, want 400 (body %s)", rec.Code, rec.Body)
+	}
+
+	// Notes exceeding maxApprovalNoteBytes return 400, not 502.
+	tooLong := strings.Repeat("a", maxApprovalNoteBytes+1)
+	rec, _ = doJSON(t, mux, tok, http.MethodPost, "/api/approvals/prk_pub1/approve", `{"note":"`+tooLong+`"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("oversized note = %d, want 400 (body %s)", rec.Code, rec.Body)
+	}
+
+	// Public "prk_"-prefixed IDs work on both approve and deny.
+	rec, got := doJSON(t, mux, tok, http.MethodPost, "/api/approvals/prk_pub1/approve", `{"note":"approved via push"}`)
+	if rec.Code != http.StatusOK || got["id"] != "pub1" || got["status"] != ApprovalApproved || got["decision_note"] != "approved via push" {
+		t.Fatalf("prk_ approve = %d %v", rec.Code, got)
+	}
+	// A note at the limit is accepted however much JSON escaping expands it.
+	quotes := strings.Repeat(`"`, maxApprovalNoteBytes)
+	rec, got = doJSON(t, mux, tok, http.MethodPost, "/api/approvals/prk_pub2/deny", `{"note":"`+strings.Repeat(`\u0022`, maxApprovalNoteBytes)+`"}`)
+	if rec.Code != http.StatusOK || got["id"] != "pub2" || got["status"] != ApprovalDenied || got["decision_note"] != quotes {
+		t.Fatalf("prk_ deny = %d %v", rec.Code, got)
 	}
 }

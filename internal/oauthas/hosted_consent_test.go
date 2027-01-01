@@ -1164,3 +1164,257 @@ func TestHostedConsentReplaceClaimUsesTheReplacerForClientEndpointsOnly(t *testi
 		})
 	}
 }
+
+func TestHostedConsentRefusesAPageThatShowedAnotherApp(t *testing.T) {
+	for name, test := range map[string]struct {
+		app      *consentApp
+		approved bool
+		status   int
+	}{
+		"the app that asks":            {&consentApp{ReturnsTo: "client.example"}, true, http.StatusFound},
+		"another app":                  {&consentApp{ReturnsTo: "claude.ai"}, true, http.StatusBadRequest},
+		"a publisher it does not have": {&consentApp{ReturnsTo: "client.example", Host: "claude.ai"}, true, http.StatusBadRequest},
+		"no app":                       {&consentApp{}, true, http.StatusBadRequest},
+		"a Platform from before":       {nil, true, http.StatusFound},
+		"a denial of another app":      {&consentApp{ReturnsTo: "claude.ai"}, false, http.StatusFound},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHostedConsentHarness(t)
+			request := h.authorize(t, h.server.issuer+"/mcp")
+			claims := h.claims(request, "jti-shown-app-0123456789")
+			claims.App, claims.Approved = test.app, test.approved
+			if rec := completeHostedConsent(h.mux, request, approvalAssertion(t, h.privateKey, claims), nil); rec.Code != test.status {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, test.status, rec.Body)
+			}
+		})
+	}
+}
+
+func TestHostedConsentTellsPlatformWhichAppAsks(t *testing.T) {
+	h := newHostedConsentHarness(t)
+	request := authorizationRequest{
+		clientID: "https://Claude.ai/oauth/client.json", redirectURI: "http://localhost:51234/callback",
+		resourcePath: "/mcp", generation: h.server.tokenGeneration,
+	}
+	rec := httptest.NewRecorder()
+	h.server.beginHostedConsent(rec, httptest.NewRequest(http.MethodGet, "/authorize", nil), request, &cimdClient{name: "Claude"})
+	location, err := url.Parse(rec.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q := location.Query(); q.Get("app_returns_to") != "localhost:51234" || q.Get("app_host") != "claude.ai" || q.Get("app_name") != "Claude" {
+		t.Fatalf("consent page address = %s", location)
+	}
+	if got := displayHost("https://Client.example:443/callback"); got != "client.example" {
+		t.Fatalf("display host = %q", got)
+	}
+	for redirect, want := range map[string]string{
+		"cursor://anysphere.cursor-mcp/oauth/callback": "cursor:",
+		"com.example.app:/oauth/callback":              "com.example.app:",
+	} {
+		if got := displayHost(redirect); got != want {
+			t.Fatalf("%s is shown as %q", redirect, got)
+		}
+		// The code reaches the app at the address it registered.
+		sent := httptest.NewRecorder()
+		h.server.redirectAuthorizationCode(sent, httptest.NewRequest(http.MethodPost, "/authorize/complete", nil), authorizationRequest{redirectURI: redirect, state: "s"}, "c")
+		if got := sent.Header().Get("Location"); got != redirect+"?code=c&state=s" {
+			t.Fatalf("%s got %q", redirect, got)
+		}
+	}
+}
+
+func signInspectAssertion(t *testing.T, privateKey ed25519.PrivateKey, claims hostedInspectClaims) string {
+	t.Helper()
+	headerJSON, err := json.Marshal(hostedAssertionHeader{Algorithm: "EdDSA", Type: hostedInspectAssertionType})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimsJSON, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := base64.RawURLEncoding.EncodeToString(headerJSON) + "." + base64.RawURLEncoding.EncodeToString(claimsJSON)
+	sig := ed25519.Sign(privateKey, []byte(input))
+	return input + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func inspectHostedConsent(mux http.Handler, requestToken, assertion string) *httptest.ResponseRecorder {
+	form := url.Values{"request": {requestToken}, "assertion": {assertion}}
+	req := httptest.NewRequest(http.MethodPost, "/authorize/inspect", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestHostedConsentInspectVerifiesRequestWithoutConsumingIt(t *testing.T) {
+	h := newHostedConsentHarness(t)
+	h.epochs["/mcp/clients/personal-work"] = "epoch-1"
+	durable := newMemoryOAuthGrantStore()
+	h.server.grantStore = durable
+	h.server.SetHostedConsentAuthorizer(func(context.Context, string, string, string, string) error { return nil })
+	h.server.SetHostedConsentInspector(func(_ context.Context, subject, role, _, resource string) (HostedConsentEndpointInfo, error) {
+		if subject == "usr_other" {
+			return HostedConsentEndpointInfo{}, errors.New("not owner")
+		}
+		if subject == "usr_bound" {
+			return HostedConsentEndpointInfo{EndpointKind: "client", EndpointLabel: "Work Codex"}, fmt.Errorf("bind: %w", ErrClientBoundToOtherApp)
+		}
+		if role != "owner" && role != "operator" {
+			return HostedConsentEndpointInfo{}, errors.New("denied")
+		}
+		return HostedConsentEndpointInfo{EndpointKind: "client", EndpointLabel: "Work Codex"}, nil
+	})
+
+	requestToken := h.authorize(t, "https://engine.example/mcp/clients/personal-work")
+	hash := sha256.Sum256([]byte(requestToken))
+	baseClaims := hostedInspectClaims{
+		Audience:      h.server.issuer,
+		EngineIssuer:  h.server.issuer,
+		Subject:       "usr_owner",
+		Role:          "operator",
+		RequestSHA256: base64.RawURLEncoding.EncodeToString(hash[:]),
+		ExpiresAt:     h.now.Add(30 * time.Second).Unix(),
+	}
+
+	// Cross-type JWT rejection: approval token rejected at /authorize/inspect.
+	approvalJWT := approvalAssertion(t, h.privateKey, h.claims(requestToken, "approval_jti_wrong_endpoint"))
+	if rec := inspectHostedConsent(h.mux, requestToken, approvalJWT); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("approval JWT at /authorize/inspect = %d, want 401 (%s)", rec.Code, rec.Body)
+	}
+
+	// Inspect JWT rejected at /authorize/complete.
+	inspectJWT := signInspectAssertion(t, h.privateKey, baseClaims)
+	if rec := completeHostedConsent(h.mux, requestToken, inspectJWT, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("inspect JWT at /authorize/complete = %d, want 401 (%s)", rec.Code, rec.Body)
+	}
+
+	// Forbidden actor gets 403 without leaking endpoint label.
+	otherClaims := baseClaims
+	otherClaims.Subject = "usr_other"
+	forbiddenRec := inspectHostedConsent(h.mux, requestToken, signInspectAssertion(t, h.privateKey, otherClaims))
+	if forbiddenRec.Code != http.StatusForbidden || strings.Contains(forbiddenRec.Body.String(), "Work Codex") {
+		t.Fatalf("forbidden inspect = %d %s", forbiddenRec.Code, forbiddenRec.Body)
+	}
+
+	// Bound-to-other-app returns 200 with binding_state=bound_other_app and safe fields.
+	boundClaims := baseClaims
+	boundClaims.Subject = "usr_bound"
+	boundRec := inspectHostedConsent(h.mux, requestToken, signInspectAssertion(t, h.privateKey, boundClaims))
+	if boundRec.Code != http.StatusOK {
+		t.Fatalf("bound inspect = %d %s", boundRec.Code, boundRec.Body)
+	}
+	var boundBody hostedConsentInspectResponse
+	if err := json.Unmarshal(boundRec.Body.Bytes(), &boundBody); err != nil {
+		t.Fatal(err)
+	}
+	if boundBody.BindingState != "bound_other_app" || boundBody.EndpointLabel != "Work Codex" || boundBody.ResourcePath != "/mcp/clients/personal-work" {
+		t.Fatalf("unexpected bound inspect body: %+v", boundBody)
+	}
+
+	// Valid inspection returns 200 and does NOT consume the request.
+	okRec := inspectHostedConsent(h.mux, requestToken, inspectJWT)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("inspect = %d %s", okRec.Code, okRec.Body)
+	}
+	var okBody hostedConsentInspectResponse
+	if err := json.Unmarshal(okRec.Body.Bytes(), &okBody); err != nil {
+		t.Fatal(err)
+	}
+	if okBody.BindingState != "ready" || okBody.ClientKind != "dcr" || okBody.EndpointKind != "client" ||
+		okBody.EndpointLabel != "Work Codex" || okBody.RedirectHost == "" || okBody.ExpiresAt != h.now.Add(hostedConsentTTL).Unix() {
+		t.Fatalf("unexpected inspect body: %+v", okBody)
+	}
+	// Never expose PKCE challenge, state, or generation.
+	for _, secret := range []string{h.challenge, "opaque-state", h.server.tokenGeneration} {
+		if secret != "" && strings.Contains(okRec.Body.String(), secret) {
+			t.Fatalf("inspect response leaked %q: %s", secret, okRec.Body)
+		}
+	}
+
+	// Completion still succeeds because inspect is read-only.
+	completeClaims := h.claims(requestToken, "approval_jti_after_inspect")
+	completeClaims.Subject, completeClaims.Role = "usr_owner", "operator"
+	if rec := completeHostedConsent(h.mux, requestToken, approvalAssertion(t, h.privateKey, completeClaims), nil); rec.Code != http.StatusFound {
+		t.Fatalf("complete after inspect = %d %s", rec.Code, rec.Body)
+	}
+
+	// Re-inspecting after completion detects replay (409) via durable store.
+	if rec := inspectHostedConsent(h.mux, requestToken, inspectJWT); rec.Code != http.StatusConflict {
+		t.Fatalf("inspect after complete = %d, want 409 (%s)", rec.Code, rec.Body)
+	}
+
+	// Expired request returns 400.
+	h.now = h.now.Add(hostedConsentTTL + time.Second)
+	expiredClaims := baseClaims
+	expiredClaims.ExpiresAt = h.now.Add(30 * time.Second).Unix()
+	if rec := inspectHostedConsent(h.mux, requestToken, signInspectAssertion(t, h.privateKey, expiredClaims)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("inspect expired = %d, want 400 (%s)", rec.Code, rec.Body)
+	}
+}
+
+func TestHostedConsentInspectReturnsCIMDMetadataAndLoopbackWarning(t *testing.T) {
+	h := newHostedConsentHarness(t)
+	docs := &fakeDocs{handlers: map[string]http.HandlerFunc{}, hits: map[string]int{}}
+	docs.set("https://app.example/client.json", serveJSON(`{
+		"client_id": "https://app.example/client.json",
+		"client_name": "Acme Desktop",
+		"redirect_uris": ["http://127.0.0.1:43123/callback"],
+		"grant_types": ["authorization_code", "refresh_token"],
+		"token_endpoint_auth_method": "none"
+	}`, nil))
+	h.server.cimd.client = &http.Client{
+		Transport:     docs,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	h.epochs["/mcp"] = "narthex-root"
+	h.server.SetHostedConsentInspector(func(_ context.Context, _, role, _, resource string) (HostedConsentEndpointInfo, error) {
+		if role != "owner" && role != "admin" {
+			return HostedConsentEndpointInfo{}, errors.New("forbidden")
+		}
+		return HostedConsentEndpointInfo{EndpointKind: "root", EndpointLabel: "Full workspace MCP"}, nil
+	})
+	authReq := httptest.NewRequest(http.MethodGet, "/authorize?"+url.Values{
+		"client_id":             {"https://app.example/client.json"},
+		"redirect_uri":          {"http://127.0.0.1:43123/callback"},
+		"response_type":         {"code"},
+		"code_challenge":        {h.challenge},
+		"code_challenge_method": {"S256"},
+		"state":                 {"cimd-inspect-state"},
+		"scope":                 {"mcp"},
+		"resource":              {"https://engine.example/mcp"},
+	}.Encode(), nil)
+	authRec := httptest.NewRecorder()
+	h.mux.ServeHTTP(authRec, authReq)
+	if authRec.Code != http.StatusFound {
+		t.Fatalf("cimd authorize = %d %s", authRec.Code, authRec.Body)
+	}
+	loc, err := url.Parse(authRec.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestToken := loc.Query().Get("request")
+	hash := sha256.Sum256([]byte(requestToken))
+	inspectJWT := signInspectAssertion(t, h.privateKey, hostedInspectClaims{
+		Audience:      h.server.issuer,
+		EngineIssuer:  h.server.issuer,
+		Subject:       "usr_owner",
+		Role:          "owner",
+		RequestSHA256: base64.RawURLEncoding.EncodeToString(hash[:]),
+		ExpiresAt:     h.now.Add(30 * time.Second).Unix(),
+	})
+	rec := inspectHostedConsent(h.mux, requestToken, inspectJWT)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cimd inspect = %d %s", rec.Code, rec.Body)
+	}
+	var got hostedConsentInspectResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ClientKind != "cimd" || got.ClientHost != "app.example" || got.ClientName != "Acme Desktop" ||
+		got.RedirectHost != "127.0.0.1" || !got.Loopback || got.EndpointKind != "root" || got.EndpointLabel != "Full workspace MCP" ||
+		got.Scope != "mcp" {
+		t.Fatalf("unexpected CIMD inspect response: %+v", got)
+	}
+}

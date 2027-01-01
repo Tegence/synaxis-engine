@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -114,11 +115,26 @@ func validateLibraryChatClassification(refs []LibraryChatReplyReference) error {
 	}
 	return nil
 }
+func validLibraryChatTitle(title string) bool {
+	if title == "" || len(title) > libraryMaxNameBytes {
+		return false
+	}
+	for _, r := range title {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			return false
+		}
+	}
+	return true
+}
 func validateLibraryChatSave(request LibraryChatSaveRequest) error {
 	if err := validateLibraryChatReplyReference(request.LibraryChatReplyReference); err != nil {
 		return err
 	}
-	return validateLibraryArtifact(LibraryArtifact{Title: strings.TrimSpace(request.Title), Origin: LibraryArtifactOriginAgentDirect, ContentKind: LibraryContentArtifact})
+	title := strings.TrimSpace(request.Title)
+	if !validLibraryChatTitle(title) {
+		return errors.New("artifact title must be one line without control or hidden formatting characters")
+	}
+	return validateLibraryArtifact(LibraryArtifact{Title: title, Origin: LibraryArtifactOriginAgentDirect, ContentKind: LibraryContentArtifact})
 }
 func libraryChatSourceMatches(artifact LibraryArtifact, version LibraryArtifactVersion, client MCPClient, ref LibraryChatReplyReference) bool {
 	return artifact.ID == ref.ArtifactID && version.ArtifactID == artifact.ID && version.ID == ref.ArtifactVersionID &&

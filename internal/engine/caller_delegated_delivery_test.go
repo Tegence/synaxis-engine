@@ -164,13 +164,20 @@ func TestCallerDelegatedAccountNotThroughSharedToolGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	delegated, _ := store.Account("delegated")
-	if _, err := store.CreateConnectionGrant(ctx, ConnectionGrant{
-		Name: "Share", ConnectionID: delegated.Name, IncarnationID: delegated.IncarnationID, OwnerSubject: delegated.OwnerSubject,
+	legacyGrant := ConnectionGrant{
+		ID: "cgr_legacy_delegated", Name: "Share", ConnectionID: delegated.Name, IncarnationID: delegated.IncarnationID, OwnerSubject: delegated.OwnerSubject,
 		CreatedBy: "usr_owner", RecipientKind: "subject", RecipientRef: client.Subject, RecipientSubjects: []string{client.Subject},
-		Tools: []string{"search"}, ExpiresAt: time.Now().Add(time.Hour),
-	}, accountPolicyPrecondition(delegated)); err != nil {
-		t.Fatal(err)
+		Tools: []string{"search"}, ExpiresAt: time.Now().Add(time.Hour), SourceRevision: delegated.Revision, Revision: 1,
 	}
+	if _, err := store.CreateConnectionGrant(ctx, legacyGrant, accountPolicyPrecondition(delegated)); !errors.Is(err, ErrAccountPolicyPrecondition) {
+		t.Fatalf("creating a shared tool grant on a caller-delegated account: err=%v, want %v", err, ErrAccountPolicyPrecondition)
+	}
+	// Defense-in-depth: even if a legacy grant exists in storage, projection and
+	// dispatch still refuse to admit a caller-delegated account through it.
+	store.mu.Lock()
+	cp := copyConnectionGrant(legacyGrant)
+	store.connectionGrants = append(store.connectionGrants, &cp)
+	store.mu.Unlock()
 	if err := gateway.RefreshMCPClients(ctx); err != nil {
 		t.Fatal(err)
 	}

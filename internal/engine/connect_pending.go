@@ -31,6 +31,46 @@ type PendingConnectStore interface {
 	TakePendingConnect(ctx context.Context, stateHash string) (payload []byte, found bool, err error)
 }
 
+// PendingConnectCleaner removes durable pending upstream OAuth connects whose
+// decrypted payload matches a predicate. Both FileStore and PgStore implement it.
+type PendingConnectCleaner interface {
+	DeletePendingConnectsWhere(ctx context.Context, match func(payload []byte) bool) (int, error)
+}
+
+func pendingConnectMatchesMember(name, memberSubject, targetAccount, targetSubject string) bool {
+	if memberSubject == "" {
+		return false
+	}
+	if targetAccount != "" && name != targetAccount {
+		return false
+	}
+	if targetSubject != "" && memberSubject != targetSubject {
+		return false
+	}
+	return true
+}
+
+func deleteMemberPendingConnects(ctx context.Context, cleaner PendingConnectCleaner, account, subject string) (int, error) {
+	if cleaner == nil || (account == "" && subject == "") {
+		return 0, nil
+	}
+	return cleaner.DeletePendingConnectsWhere(ctx, func(payload []byte) bool {
+		var r struct {
+			Name          string `json:"name"`
+			MemberSubject string `json:"member_subject"`
+		}
+		return json.Unmarshal(payload, &r) == nil && pendingConnectMatchesMember(r.Name, r.MemberSubject, account, subject)
+	})
+}
+
+// pendingConnectTarget records one account in a multi-account OAuth bundle.
+type pendingConnectTarget struct {
+	Name                string                      `json:"name"`
+	URL                 string                      `json:"url"`
+	Scope               string                      `json:"scope"`
+	AccountPrecondition OAuthCompletionPrecondition `json:"account_precondition"`
+}
+
 // pendingConnectRecord is pendingConnect's durable form. Field names are a
 // stored format: add fields, never rename them.
 type pendingConnectRecord struct {
@@ -50,6 +90,10 @@ type pendingConnectRecord struct {
 	StaticClient        bool                        `json:"static_client,omitempty"`
 	MemberSubject       string                      `json:"member_subject,omitempty"`
 	IncarnationID       string                      `json:"incarnation_id,omitempty"`
+	ManagedProvider     string                      `json:"managed_provider,omitempty"`
+	BrowserProofHash    string                      `json:"browser_proof_hash,omitempty"`
+	ActorSubject        string                      `json:"actor_subject,omitempty"`
+	Targets             []pendingConnectTarget      `json:"targets,omitempty"`
 }
 
 func pendingConnectStateHash(state string) string {
@@ -64,6 +108,8 @@ func (p *pendingConnect) record() pendingConnectRecord {
 		Scope: p.scope, RedirectURI: p.redirectURI, Created: p.created,
 		AccountExisted: p.accountExisted, AccountPrecondition: p.accountPrecondition,
 		StaticClient: p.staticClient, MemberSubject: p.memberSubject, IncarnationID: p.incarnationID,
+		ManagedProvider: p.managedProvider, BrowserProofHash: p.browserProofHash, ActorSubject: p.actorSubject,
+		Targets: p.targets,
 	}
 	if p.meta != nil {
 		r.Meta = *p.meta
@@ -79,6 +125,8 @@ func (r pendingConnectRecord) pending() *pendingConnect {
 		scope: r.Scope, meta: &meta, redirectURI: r.RedirectURI, created: r.Created,
 		accountExisted: r.AccountExisted, accountPrecondition: r.AccountPrecondition,
 		staticClient: r.StaticClient, memberSubject: r.MemberSubject, incarnationID: r.IncarnationID,
+		managedProvider: r.ManagedProvider, browserProofHash: r.BrowserProofHash, actorSubject: r.ActorSubject,
+		targets: r.Targets,
 	}
 }
 

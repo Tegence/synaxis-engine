@@ -145,8 +145,9 @@ per-engine machine credential server-side.
 
 ## Management API
 
-`GET /healthz`, `GET /readyz`, `GET /api/auth`, and the state-validated
-`GET /api/oauth/callback` are public. `POST /api/login` exists only when local
+`GET /healthz`, `GET /readyz`, `GET /api/auth`, and
+`GET /api/oauth/callback` (which only hands the provider's result to the
+console) are public. `POST /api/login` exists only when local
 admin authentication is explicitly enabled. Every other `/api/*` route below
 requires either a local session bearer token or `SYNAXIS_ADMIN_TOKEN`. Hosted
 requests also carry a signed Platform actor assertion; the Engine applies the
@@ -158,7 +159,8 @@ authentication.
 | `GET` | `/api/gateway`, `/api/health` | MCP endpoint metadata and per-connection health (recorded rows, revalidated in the background; `X-Synaxis-Health-Refresh: 1` probes live) |
 | `GET` | `/api/uptime` | Per-connection worst status for each of the last 30 UTC days (`up`, `degraded`, `down`; a missing day has no data), recorded by the health sweep |
 | `GET` | `/api/logs`, `/api/logs/{id}` | Summary audit rows and one recorded call |
-| `POST` | `/api/logs/{id}/replay`, `/api/logs/{id}/triage` | Replay a recorded call or persist a triage decision |
+| `GET` | `/api/activity/calls`, `/api/activity/summary` | Search over every retained call, and hourly totals for the last day |
+| `POST` | `/api/logs/{id}/replay`, `/api/logs/{id}/triage` | Replay a recorded call or persist a triage decision; triage adds `notLive` when a block is saved but the tools could not be listed again |
 | `GET, POST` | `/api/servers` | List or create credential-bearing connections |
 | `GET` | `/api/connection-model` | Read the versioned integration, connection and connected-account projection without changing existing MCP records |
 | `GET` | `/api/posture` | Administrator-only security facts: at-rest encryption, console password class, payload recording coverage, alert webhook configured, process-local state; never a secret, digest or URL |
@@ -173,6 +175,8 @@ authentication.
 | `PUT` | `/api/servers/{id}/token` | Store a bearer token for a token-auth connection |
 | `GET, PUT` | `/api/servers/{id}/tools` | Read or replace the connection's enabled-tool set; a listing failure answers `{"error","code","recovery"}`: `409` `needs_auth`/`connect` or `auth_expired`/`reauthorize`, `504` `timeout`/`retry`, `502` `unreachable` or `error`/`retry` |
 | `POST` | `/api/servers/{id}/tools/refresh` | Re-list the connection's tools from the provider and re-aggregate them; `GET` above answers from the last aggregated snapshot (failures as above) |
+| `GET`, `POST` | `/api/servers/{id}/tool-review` | What the provider changed in its tools since the last review; accept changes, or turn holding on or off |
+| `GET` | `/api/tool-reviews` | Counts of unreviewed tool changes for every connection the caller manages |
 | `PUT` | `/api/servers/{id}/tools/{tool}` | Update one tool's alias, description, or enabled policy (listing failures as above) |
 | `GET, POST` | `/api/connection-namespaces` | List visible credential folders or create a shared folder |
 | `GET, PATCH, DELETE` | `/api/connection-namespaces/{id}` | Read, rename, or delete a credential folder |
@@ -194,6 +198,8 @@ authentication.
 | `GET` | `/api/approvals` | List parked-call records |
 | `POST` | `/api/approvals/{id}/approve`, `/api/approvals/{id}/deny` | Decide a parked call |
 | `POST` | `/api/approvals/{id}/always-allow` | Grant a standing allowance for that call's tool and approve the call |
+| `POST` | `/api/approvals/{id}/approve-retry` | Approve the next identical try of a call nobody decided, once, within 24 hours; the body is `{"argsDigest": "..."}` from the listed call |
+| `POST` | `/api/approvals/{id}/withdraw-retry` | Take back a retry approval the agent has not used |
 | `GET` | `/api/approval-allowances` | List active standing allowances |
 | `POST` | `/api/approval-allowances/{id}/revoke` | Revoke a standing allowance |
 | `POST` | `/api/oauth/revoke-all` | Revoke all MCP-facing OAuth grants |
@@ -210,7 +216,8 @@ authentication.
 | `GET, POST` | `/api/library/memories` | List memory metadata or create a human-confirmed proposal for one exact active agent surface |
 | `GET, DELETE` | `/api/library/memories/{id}` | Read a card and immutable versions, or hard-forget the card, versions, and grants |
 | `GET, POST` | `/api/library/memories/{id}/versions` | List immutable versions or append a proposed correction |
-| `POST` | `/api/library/memories/{id}/review` | Review the exact current memory version and set lifecycle, trust, and freshness |
+| `GET` | `/api/library/memories/{id}/overlaps` | List the same agent's active memories that share the current version's wording |
+| `POST` | `/api/library/memories/{id}/review` | Review the exact current memory version and set lifecycle, trust, and freshness; an approval may replace other active memories of that agent in the same change |
 | `GET, POST` | `/api/library/memories/{id}/grants` | List grants or delegate the active, unexpired current version/digest to one active MCP client |
 | `POST` | `/api/library/memories/{id}/grants/{grant}/revoke` | Revoke one exact-version memory handoff |
 | `GET, POST` | `/api/library/artifacts` | List/create private immutable artifacts |
@@ -581,6 +588,29 @@ IDs, and compare-and-swap revisions. A stale tab or delayed OAuth callback
 therefore cannot write policy or credentials across a move, delete/recreate,
 or concurrent manager revocation.
 
+### Tools that change at the provider
+
+A provider can add a tool, or rewrite the description an agent reads, without
+telling anyone. The Engine keeps the definitions it first listed for each
+connection as accepted, and compares every later listing with them: after a
+policy edit, a refresh, a reconnect, a restart, and each successful health
+probe. A probe that lists something different also updates the live tools.
+
+`GET /api/servers/{id}/tool-review` returns what was added, changed or removed,
+with the old and new definition and any phrase the prompt-injection scanner
+matched. `POST` accepts changes by fingerprint. If the provider moved on in the
+meantime it answers `409 tool_review_stale` and changes nothing. `{"hold":true}`
+keeps new and changed tools of that connection off every endpoint until they
+are accepted, including changes already waiting. Hold is off by default, and a
+connection whose review state cannot be read keeps its last tools instead of
+registering a listing it cannot check.
+
+A saved decision answers `200` with `holdChanged` and `acceptedChanges`, which
+say what this request changed. If the provider could not be listed again
+afterwards, the answer also has `notLive` (`error`, `code`, `recovery`): the
+decision is saved, calls to the connection are refused until its tools are
+listed, and the Engine retries.
+
 ### Each member's own account
 
 A manager can switch a shared connection to `memberCredentials`. Its account's
@@ -745,7 +775,9 @@ connector's current rules.
 Nested `tool_result` content receives the same guards, with one shared byte
 budget for text and structured content across the result. Unsupported input or
 continuation formats, unknown content types, and nesting beyond 32 levels return
-a safe tool error and the audit marker `blocked:unsupported_content`.
+a safe tool error and the audit marker `blocked:unsupported_content`. So does a
+text file that is not valid UTF-8 when the connector has redaction rules; without
+them it passes through.
 
 The root `/mcp` aggregate is an intentional raw passthrough. Whole-connection
 endpoint bundles and `/mcp/clients/{slug}` subject-bound endpoints are also raw
@@ -961,6 +993,7 @@ The complete example is in [`.env.example`](.env.example). Important values:
 | Variable | Purpose |
 | --- | --- |
 | `PORT` / `ENGINE_PORT` | HTTP listen port |
+| `K_SERVICE` | Set by Cloud Run itself. Log lines then carry `severity` instead of `level`, so that Cloud Logging can filter them |
 | `ENGINE_ISSUER` | Canonical public origin used in OAuth metadata and MCP URLs |
 | `ENGINE_DEVELOPMENT_MODE` | Explicit local-only opt-in; generates ephemeral credentials and enables local login, never use for a hosted workspace |
 | `ENGINE_PASSWORD` | Required unique local/self-hosted console and consent password unless explicit development mode generates one |
@@ -976,6 +1009,7 @@ The complete example is in [`.env.example`](.env.example). Important values:
 | `ENGINE_ENCRYPTION_KEY` | Base64 32-byte AES-GCM key for stored secrets; required when `SYNAXIS_WORKSPACE_ID` is set |
 | `BROWSER_SIGN_IN_CONFIG` | Default empty. Optional legacy or self-hosted provider secret JSON with `provider: "browserbase"` or `"kernel"`, `apiKey`, and `projectId`. Browserbase can additionally carry `managedAuth: {"provider":"kernel","apiKey":"…","projectId":"…"}`. Each legacy configuration uses an isolated provider project and scoped key. Keep configured providers until their pending/saved profile cleanup finishes. Hosted managed Kernel uses the Platform broker. See [browser account linking](../docs/BROWSER_ACCOUNT_LINKING.md). |
 | `LINKED_ACCOUNT_OAUTH_CONFIG` | Default empty (providers unavailable). Secret JSON object keyed by provider (`instagram`, `linkedin`), each with `clientId` and `clientSecret`. Enables named OAuth account linking only. Callbacks use the configured `CONSOLE_URL` origin at `/oauth/accounts/{provider}`; never changes MCP credentials |
+| `MANAGED_MCP_OAUTH_CONFIG` | Default empty (managed MCP OAuth disabled). Secret JSON object keyed by provider (`google-workspace`), each with `clientId` and `clientSecret`. Enables single-click OAuth for Google Workspace MCP connections without storing `clientSecret` in the Engine account store; callbacks use `CONSOLE_URL` at `/oauth/mcp/callback` |
 | `CONSOLE_URL` | Browser destination after upstream OAuth |
 | `CONSOLE_ORIGIN` | Allowed browser origins for the legacy direct console |
 | `ENGINE_SKILL_DRAFT_OPENAI_URL` | Optional HTTPS OpenAI-compatible API base or full Chat Completions endpoint for direct self-hosted skill drafts |
@@ -983,11 +1017,11 @@ The complete example is in [`.env.example`](.env.example). Important values:
 | `ENGINE_SKILL_DRAFT_OPENAI_MODEL` | Optional direct-creator model name; defaults to `gpt-4.1-mini` after URL/key are configured |
 | `ACCOUNTS_PATH` | File-store path when `DATABASE_URL` is unset; defaults to `accounts.json`, which is gitignored and must never be committed populated |
 | `ENGINE_TRUST_PROXY_HEADERS` | Keys login and consent rate limiting on the last `X-Forwarded-For` hop; enable only directly behind exactly one reverse proxy you control |
-| `ALERT_WEBHOOK_URL` | Slack/Discord-compatible webhook for account down/recovered alerts and approval pings |
+| `ALERT_WEBHOOK_URL` | Slack/Discord-compatible webhook for down/recovered alerts and approval pings of shared and service connections; a personal connection never reaches it |
 | `APPROVAL_TIMEOUT_SECONDS` | How long an approval-gated call waits for a decision before expiring; defaults to `180` |
 | `ENGINE_RECORD_PAYLOADS` | `true` records request and result payloads for calls on the default `/mcp` endpoint; connectors opt in per connector |
 | `AUDIT_RETENTION_DAYS` | Purges audit rows older than this on the Postgres store; defaults to `30`, `0` keeps them forever |
-| `ENGINE_EVENTS_URL` | Default empty. Hosted Platform event endpoint `https://<platform-origin>/v1/internal/engine-events/<workspace-id>`. Its origin and workspace also configure the hosted browser broker. |
+| `ENGINE_EVENTS_URL` | Default empty. Hosted Platform event endpoint `https://<platform-origin>/v1/internal/engine-events/<workspace-id>`. After each health sweep the Engine also reports every connection that is not working there, so the Platform can email the people able to fix it. It reports a shared call nobody approved in time, by tool and connection name and without its arguments, while its next try can still be approved. Its origin and workspace also configure the hosted browser broker. |
 | `SYNAXIS_E2E_MANAGED_BROWSER_WEB_PORT` | Default empty. Test fixture loopback Web port, read only by the explicitly tagged `synaxis_e2e` build. |
 | `SYNAXIS_ENV` | Default unset. `test` enables the loopback managed-browser fixture in the explicitly tagged `synaxis_e2e` build. |
 | `ENGINE_VERSION` | Explicit version string the Engine reports; otherwise the module version or VCS revision |
@@ -1028,6 +1062,17 @@ entitlements, workspace slugs, custom domains, and provisioning jobs do not
 belong in this module.
 
 One hosted workspace runs one isolated engine and datastore.
+
+### How much one instance takes
+
+Every connected AI app keeps one listening stream open while it runs. An
+instance holds 600 of them, and 40 for one person (or one app, at the addresses of the whole workspace). One more is answered with
+405, which the protocol reads as "no stream here": the app keeps calling tools
+and only misses news of changed ones. Beside them 250 other requests work at a
+time, those that wait for an approval included. The next ones wait up to three
+seconds and then get 503 with `Retry-After`. The host in front must hand an
+instance more than 850 requests at a time, or its own limit comes first
+(Cloud Run's default is 80).
 
 ### Running more than one instance
 

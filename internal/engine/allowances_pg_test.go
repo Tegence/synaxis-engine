@@ -40,3 +40,29 @@ func TestPgApprovalAllowanceActorsEncryptedAtRest(t *testing.T) {
 		t.Fatalf("granted_by stored in plaintext: %q", raw)
 	}
 }
+
+func TestPgApprovalDecisionTransitionIdempotency(t *testing.T) {
+	s := newPgAllowanceStore(t)
+	ctx := t.Context()
+	id := "pg_tr_" + newApprovalID()
+	t.Cleanup(func() {
+		_, _ = s.pool.Exec(context.Background(), `DELETE FROM pending_calls WHERE id=$1`, id)
+	})
+	if err := s.LogPending(ctx, PendingCall{
+		ID: id, Connector: "work", Account: "linear-pg", Tool: "save_issue", Status: ApprovalPending,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	first, changed, err := s.decidePendingTransition(ctx, id, ApprovalDecision{
+		Status: ApprovalApproved, Actor: "platform:usr_1", Note: "ok",
+	})
+	if err != nil || !changed || first.Status != ApprovalApproved {
+		t.Fatalf("first transition = (%s, changed=%v, err=%v), want (approved, true, nil)", first.Status, changed, err)
+	}
+	retry, changed, err := s.decidePendingTransition(ctx, id, ApprovalDecision{
+		Status: ApprovalApproved, Actor: "platform:usr_1", Note: "ignored",
+	})
+	if err != nil || changed || retry.Status != ApprovalApproved {
+		t.Fatalf("retry transition = (%s, changed=%v, err=%v), want (approved, false, nil)", retry.Status, changed, err)
+	}
+}

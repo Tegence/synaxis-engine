@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -210,14 +211,18 @@ func (s *PgStore) CreateLibraryHumanImageArtifactVersion(ctx context.Context, re
 		}
 		return LibraryArtifactVersion{}, err
 	}
+	var latestID string
 	var latestVersion int
 	var latestFormat string
-	err = tx.QueryRow(ctx, `SELECT version_number,format FROM narthex_library_artifact_versions WHERE artifact_id=$1 ORDER BY version_number DESC LIMIT 1`, request.ArtifactID).Scan(&latestVersion, &latestFormat)
+	err = tx.QueryRow(ctx, `SELECT id,version_number,format FROM narthex_library_artifact_versions WHERE artifact_id=$1 ORDER BY version_number DESC LIMIT 1`, request.ArtifactID).Scan(&latestID, &latestVersion, &latestFormat)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return LibraryArtifactVersion{}, ErrLibraryArtifactVersionNotFound
 	}
 	if err != nil {
 		return LibraryArtifactVersion{}, err
+	}
+	if expected := strings.TrimSpace(request.ExpectedLatestVersionID); expected != "" && latestID != expected {
+		return LibraryArtifactVersion{}, ErrLibraryArtifactVersionConflict
 	}
 	if latestFormat != LibraryArtifactFormatImage {
 		return LibraryArtifactVersion{}, ErrLibraryArtifactFormatMismatch
@@ -465,11 +470,11 @@ func (s *PgStore) encryptExistingLibraryArtifactMedia(ctx context.Context) error
 		for _, item := range payloads {
 			// Encrypting authenticates stored ciphertext under the configured key
 			// and returns it unchanged, and encrypts legacy plaintext.
-			encryptedAltText, err := s.enc(item.altText)
+			encryptedAltText, err := s.ensureEnc(item.altText)
 			if err != nil {
 				return fmt.Errorf("encrypt library artifact media %q alt text: %w", item.versionID, err)
 			}
-			encryptedData, err := s.encBytes(item.data)
+			encryptedData, err := s.ensureEncBytes(item.data)
 			if err != nil {
 				return fmt.Errorf("encrypt library artifact media %q bytes: %w", item.versionID, err)
 			}

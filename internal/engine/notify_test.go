@@ -217,3 +217,70 @@ func TestUpstreamHealthEmitsStructuredEvents(t *testing.T) {
 		t.Fatalf("recovered event = %+v", recovered)
 	}
 }
+
+func TestPersonalAndPrivateApprovalsSuppressWorkspaceEvents(t *testing.T) {
+	g := newConnectorTestGateway(t, map[string][]string{"linear": {"delete_issue"}})
+	account, ok := g.store.Account("linear")
+	if !ok {
+		t.Fatal("missing linear account")
+	}
+	account.ConnectionScope = ConnectionScopePersonal
+	account.OwnerSubject = "usr_owner"
+	if err := g.store.Upsert(t.Context(), account); err != nil {
+		t.Fatalf("upsert personal account: %v", err)
+	}
+	webhook, events := captureWebhook(t)
+	defer webhook.Close()
+	g.SetAlertWebhook(webhook.URL)
+	g.SetPublicURL("https://engine.example")
+
+	al, ok := g.approvalLog()
+	if !ok {
+		t.Fatal("store has no ApprovalLog facet")
+	}
+	ctx := context.Background()
+	expires := time.Now().Add(time.Minute)
+	if err := al.LogPending(ctx, PendingCall{
+		ID: "pers-evt", TS: time.Now(), ExpiresAt: &expires, Connector: "eng", Account: "linear",
+		Tool: "delete_issue", Status: ApprovalPending, Kind: "write",
+	}); err != nil {
+		t.Fatalf("LogPending personal: %v", err)
+	}
+	if _, err := g.DecideWithMetadata(ctx, "pers-evt", ApprovalDecision{Status: ApprovalApproved, Actor: "usr_owner"}); err != nil {
+		t.Fatalf("decide personal: %v", err)
+	}
+	// Private browser approval timeout must also not fire a workspace event.
+	due := time.Now().Add(-time.Second)
+	privID := "private_" + newApprovalID()
+	g.registerWait(privID)
+	if err := al.LogPending(ctx, PendingCall{
+		ID: privID, TS: time.Now().Add(-2 * time.Second), ExpiresAt: &due,
+		Connector: "browser", Account: "site", Tool: "submit", Status: ApprovalPending,
+		PrivateOwnerSubject: "usr_owner",
+	}); err != nil {
+		t.Fatalf("LogPending private: %v", err)
+	}
+	if approved, reason := g.WaitDecision(ctx, privID, 10*time.Millisecond); approved || reason != ApprovalExpired {
+		t.Fatalf("WaitDecision private = (%v, %q), want (false, expired)", approved, reason)
+	}
+
+	// Nor must a bound call whose connection was deleted while it waited: it
+	// may have been personal.
+	gone := PendingCall{
+		ID: newApprovalID(), TS: time.Now().Add(-2 * time.Second), ExpiresAt: &due, Connector: "eng", Account: "deleted",
+		Tool: "delete_issue", Status: ApprovalPending, AccountIncarnationID: "inc_deleted",
+	}
+	g.registerWait(gone.ID)
+	if err := al.LogPending(ctx, gone); err != nil {
+		t.Fatalf("LogPending deleted account: %v", err)
+	}
+	if approved, _ := g.WaitDecision(ctx, gone.ID, 10*time.Millisecond); approved {
+		t.Fatal("call on a deleted account was approved")
+	}
+
+	select {
+	case evt := <-events:
+		t.Fatalf("personal/private approval leaked workspace webhook event: %+v", evt)
+	case <-time.After(150 * time.Millisecond):
+	}
+}

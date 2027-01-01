@@ -13,7 +13,7 @@ func (s *FileStore) MemberLibrarySkills(_ context.Context, r LibraryMemberSkillR
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if r.Operation == "shares" || r.Operation == "share" || r.Operation == "revoke-share" {
+	if r.Operation == "shares" || r.Operation == "share" || r.Operation == "update-share" || r.Operation == "revoke-share" {
 		return s.memberSkillSharingLocked(r)
 	}
 	if r.Operation != "list" && r.Operation != "get" && r.Operation != "create" {
@@ -35,7 +35,7 @@ func (s *FileStore) MemberLibrarySkills(_ context.Context, r LibraryMemberSkillR
 		if head == nil || head.ID != r.BaseVersionID {
 			return LibraryMemberSkillResponse{}, ErrLibraryMemberSkillConflict
 		}
-		if _, err := s.createLibrarySkillVersionLocked(memberSkillVersion(r), memberSkillBundle(r)); err != nil {
+		if _, err := s.createLibrarySkillVersionLocked(memberSkillVersion(r), memberSkillBundle(r), "", true); err != nil {
 			return LibraryMemberSkillResponse{}, err
 		}
 	case "bind", "unbind":
@@ -56,8 +56,8 @@ func (s *FileStore) MemberLibrarySkills(_ context.Context, r LibraryMemberSkillR
 		if r.Operation == "bind" {
 			binding := memberSkillBinding(r)
 			if skill := s.librarySkillLocked(r.SkillID); skill != nil && !memberOwnsSkill(*skill, r.Subject) {
-				g := memberSkillGrant(s.skillGrantsLocked(), r)
-				if g == nil || !skillGrantAllows(*g, r.SkillID, r.VersionID, client.Subject, time.Now().UTC()) {
+				g := memberSkillGrantForBind(s.skillGrantsLocked(), r.SkillID, r.VersionID, r.Subject, client.Subject, time.Now().UTC())
+				if g == nil {
 					return LibraryMemberSkillResponse{}, ErrLibraryMemberSkillAccess
 				}
 				binding.SharedGrantID = g.ID

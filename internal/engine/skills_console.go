@@ -282,6 +282,10 @@ func (c *ConsoleAPI) handleCreateSkillSource(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "url is required"})
 		return
 	}
+	if err := validateSkillSourceURL(url); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	repo := strings.TrimSpace(req.Repo)
 	if repo == "" {
 		repo = deriveRepoLabel(url)

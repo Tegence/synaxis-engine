@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -55,7 +56,7 @@ func TestGitFetcherFetchesLocalRepo(t *testing.T) {
 	runGitCmd(t, repoDir, "add", ".")
 	runGitCmd(t, repoDir, "commit", "-m", "add incident-triage skill")
 
-	f := newGitFetcher()
+	f := &gitFetcher{allowLocal: true}
 	commit, author, files, err := f.Fetch(context.Background(), repoDir, "", "main", "skills")
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
@@ -88,7 +89,7 @@ func TestGitFetcherMissingSkillsDirIsNotFatal(t *testing.T) {
 	runGitCmd(t, repoDir, "add", ".")
 	runGitCmd(t, repoDir, "commit", "-m", "initial")
 
-	f := newGitFetcher()
+	f := &gitFetcher{allowLocal: true}
 	_, _, files, err := f.Fetch(context.Background(), repoDir, "", "main", "skills")
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
@@ -102,5 +103,97 @@ func TestGitFetcherRequiresURL(t *testing.T) {
 	f := newGitFetcher()
 	if _, _, _, err := f.Fetch(context.Background(), "", "", "main", "skills"); err == nil {
 		t.Fatal("expected an error for an empty url")
+	}
+}
+
+// The production fetcher accepts only https remotes: a local path, file://,
+// ssh, git://, cleartext http, an option-looking URL, embedded credentials or
+// a private IP literal would let a console user read Engine-host files, run
+// git options, or reach internal services.
+func TestGitFetcherRejectsNonHTTPSSources(t *testing.T) {
+	f := newGitFetcher()
+	for _, raw := range []string{
+		t.TempDir(),
+		"file:///etc",
+		"ssh://git@example.com/repo.git",
+		"git://example.com/repo.git",
+		"http://example.com/repo.git",
+		"--upload-pack=touch /tmp/pwned",
+		"-uhttps://example.com/repo.git",
+		"https://user:secret@example.com/repo.git",
+		"https://169.254.169.254/repo.git",
+		"https:///repo.git",
+	} {
+		if _, _, _, err := f.Fetch(context.Background(), raw, "", "main", "skills"); err == nil {
+			t.Errorf("Fetch(%q) succeeded, want rejection", raw)
+		}
+	}
+	if _, _, _, err := f.Fetch(context.Background(), "https://example.com/repo.git", "", "--upload-pack=x", "skills"); err == nil {
+		t.Error("an option-looking branch was accepted")
+	}
+}
+
+// A repository's symlinks are never followed out of the clone.
+func TestScanSkillFilesNeverReadsOutsideTheClone(t *testing.T) {
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.md")
+	if err := os.WriteFile(secret, []byte("HOST-SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	skills := filepath.Join(root, "skills")
+	if err := os.MkdirAll(skills, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skills, "real.md"), []byte("real"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(skills, "leak.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "linked")); err != nil {
+		t.Fatal(err)
+	}
+	files, err := scanSkillFiles(root, "skills")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 || files[0].Content != "real" {
+		t.Fatalf("files = %+v, want only the regular file", files)
+	}
+	for _, path := range []string{"../" + filepath.Base(outside), "linked"} {
+		if files, err := scanSkillFiles(root, path); err == nil {
+			t.Fatalf("path %q escaped the clone: %+v", path, files)
+		}
+	}
+}
+
+// A symlink committed to a skill repository arrives as a plain file holding
+// the link text, never as a link to a host file.
+func TestGitFetcherNeverFollowsCommittedSymlinks(t *testing.T) {
+	requireGit(t)
+	secret := filepath.Join(t.TempDir(), "secret.md")
+	if err := os.WriteFile(secret, []byte("HOST-SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repoDir := t.TempDir()
+	runGitCmd(t, repoDir, "init", "--initial-branch=main")
+	if err := os.MkdirAll(filepath.Join(repoDir, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(repoDir, "skills", "leak.md")); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(t, repoDir, "add", ".")
+	runGitCmd(t, repoDir, "commit", "-m", "symlinked skill")
+
+	_, _, files, err := (&gitFetcher{allowLocal: true}).Fetch(context.Background(), repoDir, "", "main", "skills")
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	for _, f := range files {
+		if strings.Contains(f.Content, "HOST-SECRET") {
+			t.Fatalf("a committed symlink read a host file: %+v", f)
+		}
 	}
 }

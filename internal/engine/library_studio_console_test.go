@@ -710,4 +710,97 @@ func TestHostedPlatformArtifactDraftImportIsIdempotentAndBounded(t *testing.T) {
 	if skillConflict.Code != http.StatusConflict {
 		t.Fatalf("skill import with changed assumptions = %d body=%s", skillConflict.Code, skillConflict.Body)
 	}
+
+	// Replaying an already-imported artifact draft still succeeds after its
+	// cited source artifact is deleted, while a new request citing the deleted
+	// source fails with 404.
+	if found, err := store.DeleteLibraryArtifact(ctx, source.ID); err != nil || !found {
+		t.Fatalf("delete cited source artifact found=%v err=%v", found, err)
+	}
+	replayAfterDelete := httptest.NewRecorder()
+	mux.ServeHTTP(replayAfterDelete, platformArtifactDraftImportRequest(t, privateKey, now, body, "usr_owner", "owner"))
+	var afterDeleteResp struct {
+		Draft    LibraryArtifactDraft `json:"draft"`
+		Replayed bool                 `json:"replayed"`
+	}
+	if err := json.Unmarshal(replayAfterDelete.Body.Bytes(), &afterDeleteResp); err != nil {
+		t.Fatal(err)
+	}
+	if replayAfterDelete.Code != http.StatusOK || !afterDeleteResp.Replayed || afterDeleteResp.Draft.ID != draft.ID {
+		t.Fatalf("replay after source delete = %d body=%s", replayAfterDelete.Code, replayAfterDelete.Body)
+	}
+	freshAfterDelete := httptest.NewRecorder()
+	mux.ServeHTTP(freshAfterDelete, platformArtifactDraftImportRequest(t, privateKey, now, bytes.Replace(body, []byte("ardr_0123456789abcdef"), []byte("ardr_gone_0123456789a"), 1), "usr_owner", "owner"))
+	if freshAfterDelete.Code != http.StatusNotFound {
+		t.Fatalf("fresh import after source delete = %d body=%s", freshAfterDelete.Code, freshAfterDelete.Body)
+	}
+}
+
+func TestLibraryConsoleDraftHandlersRejectInvalidInputAndUnexpectedFormat(t *testing.T) {
+	skillCalls := 0
+	artifactCalls := 0
+	gen := &countingLibraryStudioGenerator{
+		onSkill:    func() { skillCalls++ },
+		onArtifact: func() { artifactCalls++ },
+		artifactResult: ArtifactDraftGeneration{
+			Title: "Wrong format", Content: "body", Format: LibraryArtifactFormatText,
+			Generator: "fake", Model: "fake-model",
+		},
+	}
+	mux, token, _ := newLibraryConsole(t, WithSkillDraftGenerator(gen))
+
+	for _, body := range []string{
+		`{"name":"bad\u0007name","prompt":"Create a skill"}`,
+		`{"name":"` + strings.Repeat("a", libraryMaxNameBytes+1) + `","prompt":"Create a skill"}`,
+		`{"description":"` + strings.Repeat("b", libraryMaxDescriptionBytes+1) + `","prompt":"Create a skill"}`,
+		`{"prompt":"bad\u0000prompt"}`,
+		`{"prompt":"Create a skill","requestedCapabilities":["INVALID CAP"]}`,
+	} {
+		rec, _ := doJSON(t, mux, token, http.MethodPost, "/api/library/skill-drafts", body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("skill draft invalid body %s = %d body=%s", body, rec.Code, rec.Body)
+		}
+	}
+	if skillCalls != 0 {
+		t.Fatalf("skill generator called %d times on invalid input", skillCalls)
+	}
+
+	for _, body := range []string{
+		`{"title":"bad\u202Etitle","prompt":"Summarize"}`,
+		`{"title":"` + strings.Repeat("t", libraryMaxNameBytes+1) + `","prompt":"Summarize"}`,
+		`{"summary":"` + strings.Repeat("s", libraryMaxDescriptionBytes+1) + `","prompt":"Summarize"}`,
+		`{"prompt":"bad\u0000prompt"}`,
+	} {
+		rec, _ := doJSON(t, mux, token, http.MethodPost, "/api/library/artifact-drafts", body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("artifact draft invalid body %s = %d body=%s", body, rec.Code, rec.Body)
+		}
+	}
+	if artifactCalls != 0 {
+		t.Fatalf("artifact generator called %d times on invalid input", artifactCalls)
+	}
+
+	rec, _ := doJSON(t, mux, token, http.MethodPost, "/api/library/artifact-drafts", `{"prompt":"Summarize","format":"markdown"}`)
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "unexpected format") {
+		t.Fatalf("mismatched artifact draft format = %d body=%s", rec.Code, rec.Body)
+	}
+	if artifactCalls != 1 {
+		t.Fatalf("artifact generator calls=%d, want 1", artifactCalls)
+	}
+}
+
+type countingLibraryStudioGenerator struct {
+	onSkill        func()
+	onArtifact     func()
+	artifactResult ArtifactDraftGeneration
+}
+
+func (c *countingLibraryStudioGenerator) GenerateSkillDraft(_ context.Context, _ SkillDraftGenerationRequest) (SkillDraftGeneration, error) {
+	c.onSkill()
+	return SkillDraftGeneration{}, ErrLibraryDraftGeneratorUnavailable
+}
+
+func (c *countingLibraryStudioGenerator) GenerateArtifactDraft(_ context.Context, _ ArtifactDraftGenerationRequest) (ArtifactDraftGeneration, error) {
+	c.onArtifact()
+	return c.artifactResult, nil
 }

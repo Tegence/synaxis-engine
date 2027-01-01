@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"sort"
 	"time"
 )
 
@@ -12,7 +13,7 @@ func (s *FileStore) Collaborate(_ context.Context, actor LibraryCollaborationAct
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var zero LibraryCollaborationResult
-	if actor.Kind != "admin" && (req.Operation == "grant" || req.Operation == "grants" || req.Operation == "revoke") {
+	if actor.Kind != "admin" && collaborationAdminOp(req.Operation) {
 		return zero, ErrCollaborationForbidden
 	}
 	if actor.Kind == "client" {
@@ -34,8 +35,20 @@ func (s *FileStore) Collaborate(_ context.Context, actor LibraryCollaborationAct
 		return zero, ErrCollaborationUnavailable
 	}
 	state := cloneCollaborationState(s.libraryCollaborations[artifact.ID])
-	if _, _, _, allowed := collaborationAccess(state, actor, time.Now().UTC()); !allowed {
+	now := time.Now().UTC()
+	if _, _, _, allowed := collaborationAccess(state, actor, now); !allowed {
 		return zero, ErrCollaborationUnavailable
+	}
+	if req.Operation == "update_grant" {
+		for _, g := range state.Grants {
+			if g.ID == req.GrantID && g.Kind == "client" {
+				client, ok := s.mcpClientByIDLocked(g.Recipient)
+				if !ok || client.Status != MCPClientStatusActive || client.Epoch == "" || client.Epoch != g.ClientEpoch {
+					return zero, ErrCollaborationConflict
+				}
+				break
+			}
+		}
 	}
 	var versions []LibraryArtifactVersion
 	head := s.latestLibraryArtifactVersionLocked(artifact.ID)
@@ -51,9 +64,15 @@ func (s *FileStore) Collaborate(_ context.Context, actor LibraryCollaborationAct
 		}
 	}
 
-	result, version, changed, err := applyCollaboration(&state, *artifact, versions, actor, req, time.Now().UTC())
-	if err != nil || !changed {
+	result, version, changed, err := applyCollaboration(&state, *artifact, versions, actor, req, now)
+	if err != nil {
 		return result, err
+	}
+	if req.Operation == "read" && actor.Kind == "admin" {
+		result.Versions = s.collaborationVersionSummariesLocked(artifact.ID)
+	}
+	if !changed {
+		return result, nil
 	}
 	if epoch != "" {
 		state.Grants[len(state.Grants)-1].ClientEpoch = epoch
@@ -111,5 +130,34 @@ func (s *FileStore) CollaborationArtifacts(_ context.Context, actor LibraryColla
 			out = append(out, LibraryCollaborationSummary{ArtifactID: artifact.ID, Title: artifact.Title, Role: role, ExpiresAt: expiry})
 		}
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ArtifactID < out[j].ArtifactID })
 	return out, nil
+}
+
+func (s *FileStore) collaborationVersionSummariesLocked(artifactID string) []LibraryCollaborationVersionSummary {
+	summaries := make([]LibraryCollaborationVersionSummary, 0)
+	for _, v := range s.libraryArtifactVersions {
+		if v == nil || v.ArtifactID != artifactID {
+			continue
+		}
+		summaries = append(summaries, LibraryCollaborationVersionSummary{
+			ID:        v.ID,
+			Version:   v.Version,
+			Format:    v.Format,
+			Digest:    v.Digest,
+			SizeBytes: v.SizeBytes,
+			Changelog: v.Changelog,
+			CreatedAt: v.CreatedAt,
+		})
+	}
+	sort.Slice(summaries, func(i, j int) bool {
+		if summaries[i].Version != summaries[j].Version {
+			return summaries[i].Version > summaries[j].Version
+		}
+		return summaries[i].ID > summaries[j].ID
+	})
+	if len(summaries) > maxCollaborationVersionSummaries {
+		summaries = summaries[:maxCollaborationVersionSummaries]
+	}
+	return summaries
 }

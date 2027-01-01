@@ -52,17 +52,40 @@ type streamableMCPHandler struct {
 }
 
 func (h *streamableMCPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Legacy clients listen through GET; the stateless 2026 protocol uses a
-	// subscriptions/listen POST instead. Its required Mcp-Method header is
-	// checked against the body by the transport. Ordinary tool-call POSTs
-	// retain their caller's deadline rather than the listening-stream limit.
-	modernListen := r.Method == http.MethodPost &&
-		mcp.IsModernProtocol(r.Header.Get(mcp.HeaderProtocolVersion)) &&
-		r.Header.Get(mcp.HeaderMethod) == string(mcp.MethodSubscriptionsListen)
-	if r.Method == http.MethodGet || modernListen {
+	// Ordinary tool-call POSTs retain their caller's deadline rather than the
+	// listening-stream limit.
+	if r.Method == http.MethodGet || isModernListen(r) {
+		leave, ok := mcpListeners.enter(listenerOf(r))
+		if !ok {
+			refuseListening(w, r)
+			return
+		}
+		defer leave()
 		ctx, cancel := context.WithTimeout(r.Context(), mcpListenStreamMaxAge)
 		defer cancel()
 		r = r.WithContext(ctx)
 	}
 	h.transport.ServeHTTP(w, r)
+}
+
+// isModernListen recognizes the stateless 2026 protocol's way to listen: a
+// subscriptions/listen POST, where legacy clients use GET. Its required
+// Mcp-Method header is checked against the body by the transport.
+func isModernListen(r *http.Request) bool {
+	return r.Method == http.MethodPost &&
+		mcp.IsModernProtocol(r.Header.Get(mcp.HeaderProtocolVersion)) &&
+		r.Header.Get(mcp.HeaderMethod) == string(mcp.MethodSubscriptionsListen)
+}
+
+// refuseListening turns a listening stream away without breaking the app. The
+// protocol lets a server answer the GET with 405, meaning that it offers no
+// stream: the app goes on calling tools and only misses news of changed ones.
+func refuseListening(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		w.Header().Set("Allow", "POST, DELETE")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Retry-After", "60")
+	w.WriteHeader(http.StatusTooManyRequests)
 }

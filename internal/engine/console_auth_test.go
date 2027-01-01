@@ -236,3 +236,56 @@ func TestConsolePublicProvisioningProbes(t *testing.T) {
 		t.Fatalf("GET /api/health without auth = %d, want 401", rec.Code)
 	}
 }
+
+func TestLocalLoginMethodCacheHeadersAndMalformedBody(t *testing.T) {
+	mux := newAuthTestConsole()
+
+	// Non-POST probes must answer 405 with Allow: POST and no-store without
+	// consuming the login throttle budget.
+	for i := 0; i < 15; i++ {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/login", nil)
+		req.RemoteAddr = "198.51.100.10:1234"
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "POST" || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("GET /api/login #%d = %d Allow=%q Cache-Control=%q", i+1, rec.Code, rec.Header().Get("Allow"), rec.Header().Get("Cache-Control"))
+		}
+	}
+
+	// Malformed JSON returns 400 with no-store rather than silently hashing "".
+	badJSON := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(`{not-json`))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "198.51.100.10:1234"
+	mux.ServeHTTP(badJSON, req)
+	if badJSON.Code != http.StatusBadRequest || badJSON.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("malformed POST /api/login = %d Cache-Control=%q body=%s", badJSON.Code, badJSON.Header().Get("Cache-Control"), badJSON.Body)
+	}
+
+	// Valid credentials still succeed immediately with Cache-Control: no-store.
+	okRec := httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(`{"Password":"self-hosted-password"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "198.51.100.10:1234"
+	mux.ServeHTTP(okRec, req)
+	if okRec.Code != http.StatusOK || okRec.Header().Get("Cache-Control") != "no-store" || !strings.Contains(okRec.Body.String(), `"token"`) {
+		t.Fatalf("valid POST /api/login = %d Cache-Control=%q body=%s", okRec.Code, okRec.Header().Get("Cache-Control"), okRec.Body)
+	}
+
+	// Exceeding the throttle returns 429 with Retry-After: 60 and no-store.
+	var limited *httptest.ResponseRecorder
+	for i := 0; i < 12; i++ {
+		rec := httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(`{"Password":"wrong"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "198.51.100.11:1234"
+		mux.ServeHTTP(rec, req)
+		if rec.Code == http.StatusTooManyRequests {
+			limited = rec
+			break
+		}
+	}
+	if limited == nil || limited.Header().Get("Retry-After") != "60" || limited.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected 429 with Retry-After: 60 and Cache-Control: no-store, got %+v", limited)
+	}
+}

@@ -107,7 +107,7 @@ CREATE INDEX IF NOT EXISTS narthex_private_pending_calls_expiry_idx ON narthex_p
 // This prevents a late Approve from reviving a timed-out call and gives every
 // Engine instance one authoritative result to observe.
 
-const pendingCallColumns = `id,ts,connector,account,account_incarnation_id,account_revision,connection_namespace_id,tool,args,status,expires_at,decided_at,decided_by,decision_note,kind,caller_subject,private_owner_subject,tool_hints,approval_ref`
+const pendingCallColumns = `id,ts,connector,account,account_incarnation_id,account_revision,connection_namespace_id,tool,args,status,expires_at,decided_at,decided_by,decision_note,kind,caller_subject,private_owner_subject,tool_hints,approval_ref,endpoint_kind,endpoint_generation,retry_approved_at,retry_approved_by,retry_expires_at,retry_used_at,request_ended`
 
 var pendingCallTables = [...]string{"pending_calls", "narthex_private_pending_calls"}
 
@@ -134,6 +134,7 @@ func (s *PgStore) scanPendingCall(row pendingCallScanner) (PendingCall, error) {
 	if err := row.Scan(
 		&p.ID, &p.TS, &p.Connector, &p.Account, &p.AccountIncarnationID, &p.AccountRevision, &p.ConnectionNamespaceID, &p.Tool, &args, &p.Status,
 		&expires, &p.DecidedAt, &p.DecidedBy, &p.DecisionNote, &p.Kind, &p.CallerSubject, &p.PrivateOwnerSubject, &hints, &p.ApprovalRef,
+		&p.EndpointKind, &p.EndpointGeneration, &p.Retry.ApprovedAt, &p.Retry.ApprovedBy, &p.Retry.ExpiresAt, &p.Retry.UsedAt, &p.RequestEnded,
 	); err != nil {
 		return PendingCall{}, err
 	}
@@ -156,7 +157,11 @@ func (s *PgStore) scanPendingCall(row pendingCallScanner) (PendingCall, error) {
 	if err != nil {
 		return PendingCall{}, fmt.Errorf("decrypt pending call %q decision note: %w", p.ID, err)
 	}
-	p.DecidedBy, p.DecisionNote = decidedBy, decisionNote
+	retryApprovedBy, err := s.dec(p.Retry.ApprovedBy)
+	if err != nil {
+		return PendingCall{}, fmt.Errorf("decrypt pending call %q retry approver: %w", p.ID, err)
+	}
+	p.DecidedBy, p.DecisionNote, p.Retry.ApprovedBy = decidedBy, decisionNote, retryApprovedBy
 	return p, nil
 }
 
@@ -178,10 +183,10 @@ func (s *PgStore) LogPending(ctx context.Context, p PendingCall) error {
 	}
 	_, err = s.pool.Exec(ctx, `
 INSERT INTO `+pendingCallTable(p.ID)+`
-    (id,ts,connector,account,account_incarnation_id,account_revision,connection_namespace_id,tool,args,status,expires_at,kind,owner_boot_id,caller_subject,private_owner_subject,tool_hints,approval_ref)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+    (id,ts,connector,account,account_incarnation_id,account_revision,connection_namespace_id,tool,args,status,expires_at,kind,owner_boot_id,caller_subject,private_owner_subject,tool_hints,approval_ref,endpoint_kind,endpoint_generation)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
 		p.ID, p.TS, p.Connector, p.Account, p.AccountIncarnationID, p.AccountRevision, p.ConnectionNamespaceID,
-		p.Tool, encryptedArgs, p.Status, p.ExpiresAt, p.Kind, s.bootID, p.CallerSubject, p.PrivateOwnerSubject, encodeToolHints(p.Annotations), p.ApprovalRef)
+		p.Tool, encryptedArgs, p.Status, p.ExpiresAt, p.Kind, s.bootID, p.CallerSubject, p.PrivateOwnerSubject, encodeToolHints(p.Annotations), p.ApprovalRef, p.EndpointKind, p.EndpointGeneration)
 	return err
 }
 
@@ -207,7 +212,7 @@ func (s *PgStore) ApprovalCall(ctx context.Context, id string) (PendingCall, boo
 	return p, true, nil
 }
 
-func (s *PgStore) pendingTransitionResult(ctx context.Context, id, wanted string) (PendingCall, error) {
+func (s *PgStore) pendingTransitionResult(ctx context.Context, id, wanted string, now time.Time) (PendingCall, error) {
 	p, found, err := s.ApprovalCall(ctx, id)
 	if err != nil {
 		return PendingCall{}, err
@@ -218,10 +223,45 @@ func (s *PgStore) pendingTransitionResult(ctx context.Context, id, wanted string
 	if p.Status == wanted { // idempotent retry of the same terminal action
 		return p, nil
 	}
-	if p.Status == ApprovalPending && approvalIsDue(p, time.Now()) {
+	if p.Status == ApprovalPending && approvalIsDue(p, now) {
+		expired, expireErr := s.expireDuePending(ctx, id, now)
+		if expireErr == nil {
+			return expired, ErrApprovalExpired
+		}
+		if errors.Is(expireErr, ErrApprovalNotPending) {
+			return expired, ErrApprovalNotPending
+		}
 		return p, ErrApprovalExpired
 	}
+	if wanted == ApprovalExpired && p.Status == ApprovalPending && !approvalIsDue(p, now) {
+		return p, ErrApprovalNotDue
+	}
 	return p, ErrApprovalNotPending
+}
+
+func (s *PgStore) expireDuePending(ctx context.Context, id string, now time.Time) (PendingCall, error) {
+	p, err := s.scanPendingCall(s.pool.QueryRow(ctx, `
+UPDATE `+pendingCallTable(id)+`
+SET status='expired', decided_at=$2, decided_by='engine', decision_note='approval deadline elapsed'
+WHERE id=$1 AND status='pending' AND expires_at <= $2
+RETURNING `+pendingCallColumns, id, now))
+	if err == nil {
+		return p, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return PendingCall{}, err
+	}
+	existing, found, readErr := s.ApprovalCall(ctx, id)
+	if readErr != nil {
+		return PendingCall{}, readErr
+	}
+	if !found {
+		return PendingCall{}, ErrApprovalNotFound
+	}
+	if existing.Status == ApprovalExpired {
+		return existing, nil
+	}
+	return existing, ErrApprovalNotPending
 }
 
 // SetDecision is the compatibility wrapper for direct store callers. It uses
@@ -232,46 +272,54 @@ func (s *PgStore) SetDecision(ctx context.Context, id, status string) error {
 }
 
 // DecidePending atomically transitions pending -> approved|denied. The
-// deadline predicate is inside the UPDATE (rather than only in Go) so two
-// console requests and a timeout race cannot both win.
+// deadline predicate is inside the UPDATE using a single Go UTC timestamp so
+// two console requests and a timeout race cannot both win and DB/Go clock
+// skew cannot misclassify a due row.
 func (s *PgStore) DecidePending(ctx context.Context, id string, decision ApprovalDecision) (PendingCall, error) {
+	p, _, err := s.decidePendingTransition(ctx, id, decision)
+	return p, err
+}
+
+func (s *PgStore) decidePendingTransition(ctx context.Context, id string, decision ApprovalDecision) (PendingCall, bool, error) {
 	decision, err := normalizeHumanDecision(decision)
 	if err != nil {
-		return PendingCall{}, err
+		return PendingCall{}, false, err
 	}
+	now := time.Now().UTC()
 	// A call whose owning process stopped heartbeating has no waiter left to
 	// dispatch it, so cancel it rather than record a decision for a call that
 	// will never run. Rows without an owner were parked by an Engine that
 	// predates heartbeats; their liveness is unknown, so they are left alone.
 	abandoned, err := s.scanPendingCall(s.pool.QueryRow(ctx, `
 UPDATE `+pendingCallTable(id)+`
-SET status='cancelled', decided_at=now(), decided_by='engine',
+SET status='cancelled', decided_at=$2, decided_by='engine',
     decision_note='Engine stopped; original MCP request was not replayed'
-WHERE id=$1 AND status='pending' AND expires_at > now() AND owner_boot_id <> ''
-  AND heartbeat_at < now() - ($2::bigint * interval '1 second')
-RETURNING `+pendingCallColumns, id, int64(approvalOwnerStaleAfter/time.Second)))
+WHERE id=$1 AND status='pending' AND expires_at > $2 AND owner_boot_id <> ''
+  AND heartbeat_at < now() - ($3::bigint * interval '1 second')
+RETURNING `+pendingCallColumns, id, now, int64(approvalOwnerStaleAfter/time.Second)))
 	if err == nil {
-		return abandoned, ErrApprovalNotPending
+		return abandoned, false, ErrApprovalNotPending
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return PendingCall{}, err
+		return PendingCall{}, false, err
 	}
 	actor, note, err := s.encryptDecisionMetadata(decision.Actor, decision.Note)
 	if err != nil {
-		return PendingCall{}, err
+		return PendingCall{}, false, err
 	}
 	p, err := s.scanPendingCall(s.pool.QueryRow(ctx, `
 UPDATE `+pendingCallTable(id)+`
-SET status=$2, decided_at=now(), decided_by=$3, decision_note=$4
-WHERE id=$1 AND status='pending' AND expires_at > now()
-RETURNING `+pendingCallColumns, id, decision.Status, actor, note))
+SET status=$2, decided_at=$5, decided_by=$3, decision_note=$4
+WHERE id=$1 AND status='pending' AND expires_at > $5
+RETURNING `+pendingCallColumns, id, decision.Status, actor, note, now))
 	if err == nil {
-		return p, nil
+		return p, true, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return PendingCall{}, err
+		return PendingCall{}, false, err
 	}
-	return s.pendingTransitionResult(ctx, id, decision.Status)
+	existing, resErr := s.pendingTransitionResult(ctx, id, decision.Status, now)
+	return existing, false, resErr
 }
 
 // encryptDecisionMetadata applies the at-rest cipher to caller-supplied
@@ -294,9 +342,10 @@ func (s *PgStore) encryptDecisionMetadata(actor, note string) (string, string, e
 // ExpirePending atomically transitions only a due pending call. Calling it
 // again after a successful expiry is idempotent.
 func (s *PgStore) ExpirePending(ctx context.Context, id string, now time.Time) (PendingCall, error) {
+	now = now.UTC()
 	p, err := s.scanPendingCall(s.pool.QueryRow(ctx, `
 UPDATE `+pendingCallTable(id)+`
-SET status='expired', decided_at=now(), decided_by='engine', decision_note='approval deadline elapsed'
+SET status='expired', decided_at=$2, decided_by='engine', decision_note='approval deadline elapsed'
 WHERE id=$1 AND status='pending' AND expires_at <= $2
 RETURNING `+pendingCallColumns, id, now))
 	if err == nil {
@@ -305,13 +354,20 @@ RETURNING `+pendingCallColumns, id, now))
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return PendingCall{}, err
 	}
-	return s.pendingTransitionResult(ctx, id, ApprovalExpired)
+	return s.pendingTransitionResult(ctx, id, ApprovalExpired, now)
 }
 
-// CancelPending records that the original MCP request ended before a human
-// decision. It cannot cancel a genuinely timed-out call; that row becomes
-// expired instead.
+// CancelPending closes a call before a human decision. It cannot cancel a
+// genuinely timed-out call; that row becomes expired instead.
 func (s *PgStore) CancelPending(ctx context.Context, id, actor, note string) (PendingCall, error) {
+	return s.cancelPending(ctx, id, actor, note, false)
+}
+
+func (s *PgStore) CancelEndedRequest(ctx context.Context, id string) (PendingCall, error) {
+	return s.cancelPending(ctx, id, "engine", requestEndedNote, true)
+}
+
+func (s *PgStore) cancelPending(ctx context.Context, id, actor, note string, requestEnded bool) (PendingCall, error) {
 	actor = strings.TrimSpace(actor)
 	if actor == "" {
 		actor = "engine"
@@ -324,18 +380,19 @@ func (s *PgStore) CancelPending(ctx context.Context, id, actor, note string) (Pe
 	if err != nil {
 		return PendingCall{}, err
 	}
+	now := time.Now().UTC()
 	p, err := s.scanPendingCall(s.pool.QueryRow(ctx, `
 UPDATE `+pendingCallTable(id)+`
-SET status='cancelled', decided_at=now(), decided_by=$2, decision_note=$3
-WHERE id=$1 AND status='pending' AND expires_at > now()
-RETURNING `+pendingCallColumns, id, encActor, encNote))
+SET status='cancelled', decided_at=$4, decided_by=$2, decision_note=$3, request_ended=$5
+WHERE id=$1 AND status='pending' AND expires_at > $4
+RETURNING `+pendingCallColumns, id, encActor, encNote, now, requestEnded))
 	if err == nil {
 		return p, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return PendingCall{}, err
 	}
-	return s.pendingTransitionResult(ctx, id, ApprovalCancelled)
+	return s.pendingTransitionResult(ctx, id, ApprovalCancelled, now)
 }
 
 // ExpireTimedOutPending is the safe maintenance sweep: only rows whose stored

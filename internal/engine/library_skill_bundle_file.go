@@ -163,7 +163,7 @@ func (s *FileStore) CreateLibrarySkillWithInitialBundle(_ context.Context, skill
 func (s *FileStore) CreateLibrarySkillBundleVersion(_ context.Context, version LibrarySkillVersion, bundle LibrarySkillBundle) (LibrarySkillVersion, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.createLibrarySkillVersionLocked(version, &bundle)
+	return s.createLibrarySkillVersionLocked(version, &bundle, "", false)
 }
 
 // LibrarySkillFileBytes returns one file of one exact immutable version. The
@@ -359,7 +359,11 @@ func (s *FileStore) StageLibraryMCPClientSkillBlob(_ context.Context, endpointCl
 // UpdateLibrarySkillDescription edits the record's description in one save.
 // It is an owner/admin metadata change: versions, bindings, slug, and name
 // are untouched, and the Engine-managed guide cannot be edited.
-func (s *FileStore) UpdateLibrarySkillDescription(_ context.Context, skillID, description string) (LibrarySkill, error) {
+func (s *FileStore) UpdateLibrarySkillDescription(ctx context.Context, skillID, description string) (LibrarySkill, error) {
+	return s.updateLibrarySkillDescriptionCAS(ctx, skillID, description, nil)
+}
+
+func (s *FileStore) updateLibrarySkillDescriptionCAS(_ context.Context, skillID, description string, expectedUpdatedAt *time.Time) (LibrarySkill, error) {
 	if isBuiltInLibrarySkillID(skillID) {
 		return LibrarySkill{}, ErrLibraryBuiltInManaged
 	}
@@ -371,6 +375,12 @@ func (s *FileStore) UpdateLibrarySkillDescription(_ context.Context, skillID, de
 	skill := s.librarySkillLocked(skillID)
 	if skill == nil {
 		return LibrarySkill{}, ErrLibrarySkillNotFound
+	}
+	if skill.Private {
+		return LibrarySkill{}, ErrLibraryMemberSkillAccess
+	}
+	if expectedUpdatedAt != nil && !skill.UpdatedAt.UTC().Truncate(time.Microsecond).Equal(expectedUpdatedAt.UTC().Truncate(time.Microsecond)) {
+		return LibrarySkill{}, ErrLibrarySkillVersionConflict
 	}
 	previousDescription, previousUpdatedAt := skill.Description, skill.UpdatedAt
 	skill.Description = description

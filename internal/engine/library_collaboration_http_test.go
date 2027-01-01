@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -95,6 +96,80 @@ func TestLibraryCollaborationExternalMCPIsOneArtifactAndLive(t *testing.T) {
 	}
 	if result = invoke(a.ID, "tools/list", `{}`); result.Code != 401 {
 		t.Fatal("revoked MCP still available", result.Code)
+	}
+}
+
+func TestLibraryCollaborationMCPRequiresBearerPrefixAndRefusesVersion(t *testing.T) {
+	store := newLibraryFileStore(t)
+	a, v1 := collaborationFixture(t, store)
+	if _, err := store.CreateLibraryArtifactVersion(context.Background(), LibraryArtifactVersion{
+		ArtifactID: a.ID, Format: LibraryArtifactFormatMarkdown, Body: "# Research\nVersion two", CreatedBy: "usr_owner",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	grant, err := store.Collaborate(context.Background(), LibraryCollaborationActor{Kind: "admin", Ref: "usr_owner"}, LibraryCollaborationRequest{
+		Operation: "grant", ArtifactID: a.ID, Kind: "external_agent", Label: "Reader agent", Role: "view",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	console := &ConsoleAPI{libraryStore: store}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/public/artifacts/mcp/{artifact}/{grant}", console.handleCollaborationMCP)
+
+	// Missing "Bearer " prefix must fail closed even when the raw header is 43 chars.
+	rawReq := httptest.NewRequest("POST", "/api/public/artifacts/mcp/"+a.ID+"/"+grant.Grant.ID, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
+	rawReq.Header.Set("Authorization", grant.Token)
+	rawReq.Header.Set("Content-Type", "application/json")
+	rawReq.Header.Set("Accept", "application/json, text/event-stream")
+	rawRec := httptest.NewRecorder()
+	mux.ServeHTTP(rawRec, rawReq)
+	if rawRec.Code != http.StatusUnauthorized {
+		t.Fatalf("raw token without Bearer prefix accepted: %d", rawRec.Code)
+	}
+
+	// A valid Bearer token cannot read an older version.
+	verReq := httptest.NewRequest("POST", "/api/public/artifacts/mcp/"+a.ID+"/"+grant.Grant.ID, strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"artifact_collaborate","arguments":{"operation":"version","versionId":"`+v1.ID+`"}}}`))
+	verReq.Header.Set("Authorization", "Bearer "+grant.Token)
+	verReq.Header.Set("Content-Type", "application/json")
+	verReq.Header.Set("Accept", "application/json, text/event-stream")
+	verRec := httptest.NewRecorder()
+	mux.ServeHTTP(verRec, verReq)
+	if verRec.Code != http.StatusOK || !strings.Contains(verRec.Body.String(), "Unsupported operation") || strings.Contains(verRec.Body.String(), "Version one") {
+		t.Fatalf("MCP read an older version: %d %s", verRec.Code, verRec.Body.String())
+	}
+}
+
+func TestControlLibraryCollaborationUsesActorLabelHeaderForAdminsOnly(t *testing.T) {
+	mux, store, key, now, _ := newHostedControlConsole(t)
+	a, v1 := collaborationFixture(t, store)
+	path := "/control/v1/library/collaboration"
+
+	encodedName := base64.RawURLEncoding.EncodeToString([]byte("Amara Ọkafọ"))
+	commentBody := `{"operation":"comment","artifactId":"` + a.ID + `","requestId":"hdr-1","versionId":"` + v1.ID + `","body":"Looks great"}`
+	resp := hostedNamespaceRequestWithHeaders(t, mux, key, now, "usr_owner", "owner", "POST", path, commentBody, map[string]string{
+		controlActorLabelHeader: encodedName,
+	})
+	if resp.Code != http.StatusOK {
+		t.Fatalf("admin comment with label header: %d %s", resp.Code, resp.Body.String())
+	}
+
+	// Invalid base64 label safely falls back to actor.UserID instead of failing.
+	fallbackBody := `{"operation":"comment","artifactId":"` + a.ID + `","requestId":"hdr-2","versionId":"` + v1.ID + `","body":"Fallback note"}`
+	resp = hostedNamespaceRequestWithHeaders(t, mux, key, now, "usr_owner", "owner", "POST", path, fallbackBody, map[string]string{
+		controlActorLabelHeader: "!!!not-base64!!!",
+	})
+	if resp.Code != http.StatusOK {
+		t.Fatalf("admin comment with malformed label header: %d %s", resp.Code, resp.Body.String())
+	}
+
+	readResp := controlLibraryRequest(t, mux, key, now, "usr_owner", "owner", "POST", path, `{"operation":"read","artifactId":"`+a.ID+`"}`, "")
+	var read LibraryCollaborationResult
+	if readResp.Code != http.StatusOK || json.Unmarshal(readResp.Body.Bytes(), &read) != nil {
+		t.Fatalf("read failed: %d %s", readResp.Code, readResp.Body.String())
+	}
+	if len(read.Threads) != 2 || read.Threads[0].Comments[0].Author != "Amara Ọkafọ" || read.Threads[1].Comments[0].Author != "usr_owner" {
+		t.Fatalf("unexpected admin authors: %+v", read.Threads)
 	}
 }
 

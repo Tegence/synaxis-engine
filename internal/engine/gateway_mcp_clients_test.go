@@ -509,4 +509,27 @@ func TestMCPClientOAuthBindingRequiresItsOwnerAndDiesOnReset(t *testing.T) {
 	if err := gateway.AuthorizeMCPConsent(ctx, "usr_alice", "operator", "dcr-third", resource); !errors.Is(err, ErrMCPClientOAuthBinding) {
 		t.Fatalf("silent OAuth rebind = %v, want binding conflict", err)
 	}
+
+	// Read-only inspection verifies root, connector, owner, non-owner, and bound-client states.
+	if info, err := gateway.InspectMCPConsent(ctx, "usr_owner", "owner", "dcr-new", "/mcp"); err != nil || info.EndpointKind != "root" {
+		t.Fatalf("InspectMCPConsent(/mcp, owner) = %+v, %v", info, err)
+	}
+	if _, err := gateway.InspectMCPConsent(ctx, "usr_alice", "operator", "dcr-new", "/mcp"); err == nil {
+		t.Fatal("operator inspected shared /mcp endpoint")
+	}
+	if info, err := gateway.InspectMCPConsent(ctx, "usr_alice", "operator", "dcr-new", resource); err != nil || info.EndpointKind != "client" || info.EndpointLabel != "Alice Codex" {
+		t.Fatalf("InspectMCPConsent(same client) = %+v, %v", info, err)
+	}
+	if info, err := gateway.InspectMCPConsent(ctx, "usr_alice", "operator", "dcr-third", resource); !errors.Is(err, oauthas.ErrClientBoundToOtherApp) || info.EndpointLabel != "Alice Codex" {
+		t.Fatalf("InspectMCPConsent(other client) = %+v, %v; want ErrClientBoundToOtherApp", info, err)
+	}
+	if _, err := gateway.InspectMCPConsent(ctx, "usr_bob", "operator", "dcr-third", resource); err == nil {
+		t.Fatal("another member inspected Alice's MCP client")
+	}
+	if _, err := gateway.InspectMCPConsent(ctx, "usr_alice", "operator", "dcr-third", resource); !errors.Is(err, oauthas.ErrClientBoundToOtherApp) {
+		t.Fatalf("InspectMCPConsent must not mutate binding: %v", err)
+	}
+	if !allowsOAuthClient(t, gateway, "dcr-new", resource) {
+		t.Fatal("InspectMCPConsent mutated the live OAuth binding")
+	}
 }

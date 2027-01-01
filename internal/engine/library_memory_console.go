@@ -1,8 +1,18 @@
 package engine
 
 import (
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
+)
+
+const (
+	libraryMemoryKindHeader    = "X-Synaxis-Memory-Kind"
+	libraryMemorySurfaceHeader = "X-Synaxis-Memory-Surface"
 )
 
 func (c *ConsoleAPI) libraryMemorySupported(w http.ResponseWriter) bool {
@@ -38,11 +48,23 @@ type libraryMemoryCreateRequest struct {
 }
 
 type libraryMemoryVersionCreateRequest struct {
-	Content                 string `json:"content"`
-	SourceRunID             string `json:"sourceRunId"`
-	SourceArtifactID        string `json:"sourceArtifactId"`
-	SourceArtifactVersionID string `json:"sourceArtifactVersionId"`
-	SourceDigest            string `json:"sourceDigest"`
+	Content                 string     `json:"content"`
+	ExpectedVersionID       string     `json:"expectedVersionId"`
+	ExpectedUpdatedAt       *time.Time `json:"expectedUpdatedAt"`
+	SourceRunID             string     `json:"sourceRunId"`
+	SourceArtifactID        string     `json:"sourceArtifactId"`
+	SourceArtifactVersionID string     `json:"sourceArtifactVersionId"`
+	SourceDigest            string     `json:"sourceDigest"`
+}
+
+type libraryMemoryForgetRequest struct {
+	ExpectedVersionID string     `json:"expectedVersionId"`
+	ExpectedUpdatedAt *time.Time `json:"expectedUpdatedAt"`
+}
+
+type libraryMemoryGrantRevokeDTO struct {
+	LibraryMemoryGrant
+	Transitioned *bool `json:"transitioned,omitempty"`
 }
 
 func libraryOptionalTime(value *time.Time) time.Time {
@@ -58,6 +80,9 @@ func validateNewLibraryMemoryFreshness(now time.Time, expiresAt, reviewAfter *ti
 	}
 	if reviewAfter != nil && !reviewAfter.After(now) {
 		return &libraryMemoryRequestError{"reviewAfter must be in the future"}
+	}
+	if expiresAt != nil && reviewAfter != nil && !reviewAfter.Before(*expiresAt) {
+		return &libraryMemoryRequestError{"reviewAfter must be before expiresAt"}
 	}
 	return nil
 }
@@ -78,13 +103,34 @@ func (c *ConsoleAPI) handleLibraryMemories(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid library memory page"})
 			return
 		}
-		page, err := c.memoryStore.LibraryConsoleMemoryPage(r.Context(), cursor, limit)
+		filterRaw, hasFilter, err := libraryConsolePageHeader(r, libraryConsolePageFilterHeader)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid library memory filter"})
+			return
+		}
+		filter := LibraryMemoryFilterAll
+		if hasFilter {
+			filter = LibraryMemoryListFilter(strings.ToLower(filterRaw))
+			if !validLibraryMemoryListFilter(filter) || filter == LibraryMemoryFilterAll {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid library memory filter"})
+				return
+			}
+		}
+		now := time.Now().UTC()
+		page, err := c.memoryStore.LibraryConsoleFilteredMemoryPage(r.Context(), cursor, limit, filter, now)
+		if err != nil {
+			writeLibraryError(w, err)
+			return
+		}
+		overlaps, err := c.libraryMemoryPageOverlaps(r.Context(), filter, page, now)
 		if err != nil {
 			writeLibraryError(w, err)
 			return
 		}
 		writeLibraryConsolePageHeaders(w, page.NextCursor, libraryConsolePageKindMemories)
-		writeJSON(w, http.StatusOK, page.Memories)
+		w.Header().Add("Vary", libraryConsolePageFilterHeader)
+		w.Header().Set(libraryConsolePageReviewCountHeader, strconv.Itoa(page.ReviewCount))
+		writeJSON(w, http.StatusOK, overlaps)
 	case http.MethodPost:
 		var request libraryMemoryCreateRequest
 		if !decodeLibraryBody(w, r, &request) {
@@ -148,9 +194,44 @@ func (c *ConsoleAPI) handleLibraryMemoryByID(w http.ResponseWriter, r *http.Requ
 			Versions []LibraryMemoryVersion `json:"versions"`
 		}{memory, versions})
 	case http.MethodDelete:
-		if err := c.memoryStore.ForgetLibraryMemory(r.Context(), memoryID); err != nil {
+		var req libraryMemoryForgetRequest
+		if r.Body != nil {
+			decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+			if err := decoder.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+				return
+			} else if err == nil {
+				if err := decoder.Decode(&struct{}{}); err != io.EOF {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+					return
+				}
+			}
+		}
+		pre := LibraryMemoryPrecondition{
+			ExpectedVersionID: strings.TrimSpace(req.ExpectedVersionID),
+			ExpectedUpdatedAt: req.ExpectedUpdatedAt,
+		}
+		var (
+			forgotten LibraryMemory
+			err       error
+		)
+		switch s := c.memoryStore.(type) {
+		case *FileStore:
+			forgotten, err = s.forgetLibraryMemoryCAS(r.Context(), memoryID, pre)
+		case *PgStore:
+			forgotten, err = s.forgetLibraryMemoryCAS(r.Context(), memoryID, pre)
+		default:
+			err = c.memoryStore.ForgetLibraryMemory(r.Context(), memoryID)
+		}
+		if err != nil {
 			writeLibraryError(w, err)
 			return
+		}
+		if forgotten.Kind != "" {
+			w.Header().Set(libraryMemoryKindHeader, forgotten.Kind)
+		}
+		if forgotten.AgentSurfaceID != "" {
+			w.Header().Set(libraryMemorySurfaceHeader, forgotten.AgentSurfaceID)
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusNoContent)
@@ -178,10 +259,27 @@ func (c *ConsoleAPI) handleLibraryMemoryVersions(w http.ResponseWriter, r *http.
 		if !decodeLibraryBody(w, r, &request) {
 			return
 		}
-		memory, version, err := c.memoryStore.CreateLibraryMemoryVersion(r.Context(), memoryID, LibraryMemoryVersion{
+		pre := LibraryMemoryPrecondition{
+			ExpectedVersionID: strings.TrimSpace(request.ExpectedVersionID),
+			ExpectedUpdatedAt: request.ExpectedUpdatedAt,
+		}
+		nextVersion := LibraryMemoryVersion{
 			Content: request.Content, SourceRunID: request.SourceRunID, SourceArtifactID: request.SourceArtifactID,
 			SourceArtifactVersionID: request.SourceArtifactVersionID, SourceDigest: request.SourceDigest,
-		}, libraryActorRef(actor))
+		}
+		var (
+			memory  LibraryMemory
+			version LibraryMemoryVersion
+			err     error
+		)
+		switch s := c.memoryStore.(type) {
+		case *FileStore:
+			memory, version, err = s.createLibraryMemoryVersionCAS(r.Context(), memoryID, nextVersion, libraryActorRef(actor), pre)
+		case *PgStore:
+			memory, version, err = s.createLibraryMemoryVersionCAS(r.Context(), memoryID, nextVersion, libraryActorRef(actor), pre)
+		default:
+			memory, version, err = c.memoryStore.CreateLibraryMemoryVersion(r.Context(), memoryID, nextVersion, libraryActorRef(actor))
+		}
 		if err != nil {
 			writeLibraryError(w, err)
 			return
@@ -206,11 +304,19 @@ func (c *ConsoleAPI) handleLibraryMemoryReview(w http.ResponseWriter, r *http.Re
 	}
 	var request struct {
 		MemoryVersionID      string     `json:"memoryVersionId"`
+		ExpectedUpdatedAt    *time.Time `json:"expectedUpdatedAt"`
 		State                string     `json:"state"`
 		Trust                string     `json:"trust"`
 		ExpiresAt            *time.Time `json:"expiresAt"`
+		ClearExpiresAt       bool       `json:"clearExpiresAt"`
 		ReviewAfter          *time.Time `json:"reviewAfter"`
+		ClearReviewAfter     bool       `json:"clearReviewAfter"`
 		SupersededByMemoryID string     `json:"supersededByMemoryId"`
+		Replaces             []struct {
+			MemoryID          string     `json:"memoryId"`
+			MemoryVersionID   string     `json:"memoryVersionId"`
+			ExpectedUpdatedAt *time.Time `json:"expectedUpdatedAt"`
+		} `json:"replaces"`
 	}
 	if !decodeLibraryBody(w, r, &request) {
 		return
@@ -219,17 +325,51 @@ func (c *ConsoleAPI) handleLibraryMemoryReview(w http.ResponseWriter, r *http.Re
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid memory review state or trust"})
 		return
 	}
-	memory, err := c.memoryStore.ReviewLibraryMemory(r.Context(), r.PathValue("id"), LibraryMemoryReview{
-		MemoryVersionID: request.MemoryVersionID, State: request.State, Trust: request.Trust,
-		ExpiresAt: request.ExpiresAt, ReviewAfter: request.ReviewAfter,
-		SupersededByMemoryID: request.SupersededByMemoryID,
-		ReviewedBy:           libraryActorRef(actor), ReviewedAt: time.Now().UTC(),
-	})
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	review := LibraryMemoryReview{
+		MemoryVersionID:         request.MemoryVersionID,
+		ExpectedUpdatedAt:       request.ExpectedUpdatedAt,
+		State:                   request.State,
+		Trust:                   request.Trust,
+		ExpiresAt:               request.ExpiresAt,
+		ClearExpiresAt:          request.ClearExpiresAt,
+		ReviewAfter:             request.ReviewAfter,
+		ClearReviewAfter:        request.ClearReviewAfter,
+		RequireFutureActivation: true,
+		SupersededByMemoryID:    request.SupersededByMemoryID,
+		ReviewedBy:              libraryActorRef(actor),
+		ReviewedAt:              now,
+	}
+	replaced := make([]string, 0, len(request.Replaces))
+	for _, target := range request.Replaces {
+		if target.ExpectedUpdatedAt == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "replaces requires the expectedUpdatedAt that was read"})
+			return
+		}
+		review.Replaces = append(review.Replaces, LibraryMemoryReplacement{
+			MemoryID: target.MemoryID, MemoryVersionID: target.MemoryVersionID, ExpectedUpdatedAt: *target.ExpectedUpdatedAt,
+		})
+		replaced = append(replaced, target.MemoryID)
+	}
+	if err := validateLibraryMemoryReplacements(r.PathValue("id"), strings.ToLower(strings.TrimSpace(request.State)), review.Replaces); err != nil {
+		writeLibraryError(w, err)
+		return
+	}
+	if err := validateLibraryMemoryReviewFreshnessFlags(review); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	memory, err := c.memoryStore.ReviewLibraryMemory(r.Context(), r.PathValue("id"), review)
 	if err != nil {
 		writeLibraryError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, memory)
+	// Replaced confirms what this review superseded. An Engine that predates
+	// replaces ignores the field, so a caller must check for it.
+	writeJSON(w, http.StatusOK, struct {
+		LibraryMemory
+		Replaced []string `json:"replaced,omitempty"`
+	}{memory, replaced})
 }
 
 func (c *ConsoleAPI) handleLibraryMemoryGrants(w http.ResponseWriter, r *http.Request) {
@@ -296,10 +436,30 @@ func (c *ConsoleAPI) handleLibraryMemoryGrantRevoke(w http.ResponseWriter, r *ht
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	grant, err := c.memoryStore.RevokeLibraryMemoryGrant(r.Context(), r.PathValue("id"), r.PathValue("grant"), libraryActorRef(actor), time.Now().UTC())
+	revokedAt := time.Now().UTC()
+	var (
+		grant        LibraryMemoryGrant
+		transitioned *bool
+		err          error
+	)
+	switch s := c.memoryStore.(type) {
+	case *FileStore:
+		var changed bool
+		grant, changed, err = s.revokeLibraryMemoryGrantTransition(r.Context(), r.PathValue("id"), r.PathValue("grant"), libraryActorRef(actor), revokedAt)
+		transitioned = &changed
+	case *PgStore:
+		var changed bool
+		grant, changed, err = s.revokeLibraryMemoryGrantTransition(r.Context(), r.PathValue("id"), r.PathValue("grant"), libraryActorRef(actor), revokedAt)
+		transitioned = &changed
+	default:
+		grant, err = c.memoryStore.RevokeLibraryMemoryGrant(r.Context(), r.PathValue("id"), r.PathValue("grant"), libraryActorRef(actor), revokedAt)
+	}
 	if err != nil {
 		writeLibraryError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, grant)
+	writeJSON(w, http.StatusOK, libraryMemoryGrantRevokeDTO{
+		LibraryMemoryGrant: grant,
+		Transitioned:       transitioned,
+	})
 }

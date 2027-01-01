@@ -25,6 +25,7 @@ type stubUsageStore struct {
 	mu          sync.Mutex
 	period      *UsagePeriod
 	admitErr    error
+	admitErrs   []error // answers of the next admissions, before admitErr
 	settleErr   error
 	admissions  int
 	settlements int
@@ -74,6 +75,11 @@ func (s *stubUsageStore) AdmitUsage(
 ) (UsageReservation, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(s.admitErrs) > 0 {
+		err := s.admitErrs[0]
+		s.admitErrs = s.admitErrs[1:]
+		return UsageReservation{}, err
+	}
 	if s.admitErr != nil {
 		return UsageReservation{}, s.admitErr
 	}
@@ -477,7 +483,7 @@ func activeStubGate(t *testing.T, store *stubUsageStore, maxCallSeconds int64) *
 			MaxCallSeconds: maxCallSeconds,
 		},
 	}}
-	return &UsageGate{store: store, identity: identity, now: time.Now}
+	return &UsageGate{store: store, identity: identity, now: time.Now, sleep: sleepUsageAdmission}
 }
 
 func TestDiscoveryDoesNotAdmitUsage(t *testing.T) {
@@ -542,6 +548,67 @@ func TestGatewayCountsDispatchAndReplayButNotQuotaDenial(t *testing.T) {
 	if after != before || usageStore.admissions != 2 || usageStore.settlements != 2 {
 		t.Fatalf("denied call dispatched or counted: saves %d->%d admissions=%d settlements=%d",
 			before, after, usageStore.admissions, usageStore.settlements)
+	}
+}
+
+func usageTooSoon(code string, seconds int64) *UsageError {
+	err := usageError(code, "Too soon.")
+	err.RetryAfterSeconds = seconds
+	return err
+}
+
+// An agent that calls several tools at once meets the plan's rate limit and
+// its limit on calls at the same time. Those calls wait; they never fail.
+func TestUsageAdmissionWaitsForItsTurn(t *testing.T) {
+	admit := func(t *testing.T, store *stubUsageStore, waiting int64, asleep func(time.Duration) bool) (time.Duration, error) {
+		t.Helper()
+		gate := activeStubGate(t, store, StarterMaxCallSeconds)
+		gate.waiting.Store(waiting)
+		var waited time.Duration
+		gate.sleep = func(_ context.Context, pause time.Duration) bool {
+			waited += pause
+			return asleep == nil || asleep(pause)
+		}
+		_, err := gate.Admit(context.Background(), UsageCallMeta{})
+		if gate.waiting.Load() != waiting {
+			t.Fatalf("waiting = %d, want %d", gate.waiting.Load(), waiting)
+		}
+		return waited, err
+	}
+
+	waited, err := admit(t, &stubUsageStore{admitErrs: []error{
+		usageTooSoon("usage_concurrency_exhausted", 1), usageTooSoon("usage_rate_limited", 2),
+	}}, 0, nil)
+	if err != nil || waited != 3*time.Second {
+		t.Fatalf("waited %s, err %v", waited, err)
+	}
+	if waited, err = admit(t, &stubUsageStore{admitErr: usageTooSoon("usage_rate_limited", 3)}, 0, nil); usageErrorCode(err) != "usage_rate_limited" || waited != 18*time.Second {
+		t.Fatalf("a limit that lasts: waited %s, err %v", waited, err)
+	}
+	if waited, err = admit(t, &stubUsageStore{admitErr: usageError("usage_calls_exhausted", "Used up.")}, 0, nil); usageErrorCode(err) != "usage_calls_exhausted" || waited != 0 {
+		t.Fatalf("a used allowance: waited %s, err %v", waited, err)
+	}
+	if waited, err = admit(t, &stubUsageStore{admitErr: usageTooSoon("usage_rate_limited", 1)}, maxUsageAdmissionWaiters, nil); usageErrorCode(err) != "usage_rate_limited" || waited != 0 {
+		t.Fatalf("too many waiting: waited %s, err %v", waited, err)
+	}
+	if waited, err = admit(t, &stubUsageStore{admitErr: usageTooSoon("usage_rate_limited", 1)}, 0, func(time.Duration) bool { return false }); usageErrorCode(err) != "usage_rate_limited" || waited != time.Second {
+		t.Fatalf("a caller that left: waited %s, err %v", waited, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if sleepUsageAdmission(ctx, time.Hour) || !sleepUsageAdmission(context.Background(), time.Millisecond) {
+		t.Fatal("the wait must end with its caller, and by itself")
+	}
+}
+
+func TestUsageExhaustedSaysUntilWhen(t *testing.T) {
+	grant := UsageGrant{Status: "active", PeriodEnd: time.Date(2027, time.January, 31, 9, 0, 0, 0, time.UTC)}
+	if got := usageExhausted("usage_calls_exhausted", "tool-call", grant).Message; !strings.Contains(got, "tool-call allowance until January 31, 2027 at 09:00 UTC") || !strings.Contains(got, "owner") {
+		t.Fatalf("message = %q", got)
+	}
+	grant.Status = "trialing"
+	if got := usageExhausted("usage_calls_exhausted", "tool-call", grant).Message; !strings.Contains(got, "tool-call allowance for the trial") || strings.Contains(got, "2027") {
+		t.Fatalf("trial message = %q", got)
 	}
 }
 

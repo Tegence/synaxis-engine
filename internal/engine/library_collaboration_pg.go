@@ -12,7 +12,7 @@ var _ LibraryCollaborationStore = (*PgStore)(nil)
 
 func (s *PgStore) Collaborate(ctx context.Context, actor LibraryCollaborationActor, req LibraryCollaborationRequest) (LibraryCollaborationResult, error) {
 	var zero LibraryCollaborationResult
-	if actor.Kind != "admin" && (req.Operation == "grant" || req.Operation == "grants" || req.Operation == "revoke") {
+	if actor.Kind != "admin" && collaborationAdminOp(req.Operation) {
 		return zero, ErrCollaborationForbidden
 	}
 	tx, err := s.pool.Begin(ctx)
@@ -55,8 +55,23 @@ func (s *PgStore) Collaborate(ctx context.Context, actor LibraryCollaborationAct
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return zero, err
 	}
-	if _, _, _, allowed := collaborationAccess(state, actor, time.Now().UTC()); !allowed {
+	now := time.Now().UTC()
+	if _, _, _, allowed := collaborationAccess(state, actor, now); !allowed {
 		return zero, ErrCollaborationUnavailable
+	}
+	if req.Operation == "update_grant" {
+		for _, g := range state.Grants {
+			if g.ID == req.GrantID && g.Kind == "client" {
+				// Plain SELECT avoids lock-order inversion with RevokeMCPClient /
+				// ResetMCPClientOAuthClient, which lock narthex_mcp_clients before
+				// narthex_library_artifacts; both serialize on the artifact row lock.
+				var status, clientEpoch string
+				if err := tx.QueryRow(ctx, `SELECT status, epoch FROM narthex_mcp_clients WHERE id=$1`, g.Recipient).Scan(&status, &clientEpoch); err != nil || status != string(MCPClientStatusActive) || clientEpoch == "" || clientEpoch != g.ClientEpoch {
+					return zero, ErrCollaborationConflict
+				}
+				break
+			}
+		}
 	}
 
 	rows, err := tx.Query(ctx, `SELECT `+libraryArtifactVersionColumns+` FROM narthex_library_artifact_versions WHERE artifact_id=$1 AND (id=ANY($2::text[]) OR id=(SELECT id FROM narthex_library_artifact_versions WHERE artifact_id=$1 ORDER BY version_number DESC,id DESC LIMIT 1))`, artifact.ID, collaborationVersionIDs(state, actor, req))
@@ -76,9 +91,16 @@ func (s *PgStore) Collaborate(ctx context.Context, actor LibraryCollaborationAct
 	if rows.Err() != nil {
 		return zero, rows.Err()
 	}
-	result, version, changed, err := applyCollaboration(&state, artifact, versions, actor, req, time.Now().UTC())
+	result, version, changed, err := applyCollaboration(&state, artifact, versions, actor, req, now)
 	if err != nil {
 		return zero, err
+	}
+	if req.Operation == "read" && actor.Kind == "admin" {
+		summaries, sumErr := s.collaborationVersionSummaries(ctx, tx, artifact.ID)
+		if sumErr != nil {
+			return zero, sumErr
+		}
+		result.Versions = summaries
 	}
 	if changed {
 		if epoch != "" {
@@ -98,8 +120,13 @@ func (s *PgStore) Collaborate(ctx context.Context, actor LibraryCollaborationAct
 		if _, err = tx.Exec(ctx, `INSERT INTO narthex_library_collaborations(artifact_id,state) VALUES($1,$2) ON CONFLICT(artifact_id) DO UPDATE SET state=EXCLUDED.state`, artifact.ID, sealed); err != nil {
 			return zero, err
 		}
-		if result.Grant != nil && result.Grant.Recipient != "" {
+		if req.Operation == "grant" && result.Grant != nil && result.Grant.Recipient != "" {
 			if _, err = tx.Exec(ctx, `INSERT INTO narthex_library_collaboration_principals(artifact_id,principal_hash) VALUES($1,$2) ON CONFLICT DO NOTHING`, artifact.ID, collaborationPrincipal(LibraryCollaborationActor{Kind: result.Grant.Kind, Ref: result.Grant.Recipient})); err != nil {
+				return zero, err
+			}
+		}
+		if req.Operation == "revoke" && result.Grant != nil && result.Grant.Recipient != "" && !hasActivePrincipalGrant(state, result.Grant.Kind, result.Grant.Recipient, now) {
+			if _, err = tx.Exec(ctx, `DELETE FROM narthex_library_collaboration_principals WHERE artifact_id=$1 AND principal_hash=$2`, artifact.ID, collaborationPrincipal(LibraryCollaborationActor{Kind: result.Grant.Kind, Ref: result.Grant.Recipient})); err != nil {
 				return zero, err
 			}
 		}
@@ -181,6 +208,34 @@ func (s *PgStore) CollaborationArtifacts(ctx context.Context, actor LibraryColla
 	}
 	rows.Close()
 	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *PgStore) collaborationVersionSummaries(ctx context.Context, tx pgx.Tx, artifactID string) ([]LibraryCollaborationVersionSummary, error) {
+	rows, err := tx.Query(ctx, `SELECT id,version_number,format,digest,size_bytes,changelog,created_at FROM narthex_library_artifact_versions WHERE artifact_id=$1 ORDER BY version_number DESC,id DESC LIMIT $2`, artifactID, maxCollaborationVersionSummaries)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]LibraryCollaborationVersionSummary, 0)
+	for rows.Next() {
+		var item LibraryCollaborationVersionSummary
+		var sealedChangelog string
+		if err := rows.Scan(&item.ID, &item.Version, &item.Format, &item.Digest, &item.SizeBytes, &sealedChangelog, &item.CreatedAt); err != nil {
+			return nil, err
+		}
+		if sealedChangelog != "" {
+			plain, err := s.dec(sealedChangelog)
+			if err != nil {
+				return nil, err
+			}
+			item.Changelog = plain
+		}
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	return out, nil

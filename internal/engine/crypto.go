@@ -79,20 +79,29 @@ func (c *Cipher) Encrypt(plain string) (string, error) {
 	if c.aead == nil {
 		return "", ErrCipherUnavailable
 	}
-	if strings.HasPrefix(plain, encPrefix) {
-		// Idempotency is useful during migrations, but only preserve ciphertext
-		// that this configured key can authenticate.
-		if _, err := c.Decrypt(plain); err != nil {
-			return "", err
-		}
-		return plain, nil
-	}
+	// Always seal, even text that already looks like ciphertext. Preserving a
+	// caller-supplied "enc:v1:..." value would let anyone who can write and
+	// read back an encrypted field turn stolen ciphertext (another account's
+	// refresh token, say) into plaintext. Migrations use EnsureEncrypted.
 	nonce := make([]byte, c.aead.NonceSize())
 	if _, err := io.ReadFull(entropyReader, nonce); err != nil {
 		return "", fmt.Errorf("generate encryption nonce: %w", err)
 	}
 	ct := c.aead.Seal(nonce, nonce, []byte(plain), nil)
 	return encPrefix + base64.RawStdEncoding.EncodeToString(ct), nil
+}
+
+// EnsureEncrypted is the idempotent form for at-rest migrations only: a value
+// this key already authenticates is kept as is, anything else is sealed. It
+// must never receive user-supplied text (see Encrypt).
+func (c *Cipher) EnsureEncrypted(value string) (string, error) {
+	if c != nil && c.aead != nil && strings.HasPrefix(value, encPrefix) {
+		if _, err := c.Decrypt(value); err != nil {
+			return "", err
+		}
+		return value, nil
+	}
+	return c.Encrypt(value)
 }
 
 // Decrypt reverses Encrypt; un-prefixed input is treated as legacy plaintext.
@@ -134,12 +143,7 @@ func (c *Cipher) EncryptBytes(plain []byte) ([]byte, error) {
 	if c.aead == nil {
 		return nil, ErrCipherUnavailable
 	}
-	if bytes.HasPrefix(plain, encBytesPrefix) {
-		if _, err := c.DecryptBytes(plain); err != nil {
-			return nil, err
-		}
-		return append([]byte(nil), plain...), nil
-	}
+	// Always seal: see Encrypt. Skill files are caller-supplied and read back.
 	nonce := make([]byte, c.aead.NonceSize())
 	if _, err := io.ReadFull(entropyReader, nonce); err != nil {
 		return nil, fmt.Errorf("generate encryption nonce: %w", err)
@@ -149,6 +153,18 @@ func (c *Cipher) EncryptBytes(plain []byte) ([]byte, error) {
 	out = append(out, encBytesPrefix...)
 	out = append(out, ciphertext...)
 	return out, nil
+}
+
+// EnsureEncryptedBytes is EnsureEncrypted for bytea columns: at-rest
+// migrations only, never user-supplied bytes.
+func (c *Cipher) EnsureEncryptedBytes(value []byte) ([]byte, error) {
+	if c != nil && c.aead != nil && bytes.HasPrefix(value, encBytesPrefix) {
+		if _, err := c.DecryptBytes(value); err != nil {
+			return nil, err
+		}
+		return append([]byte(nil), value...), nil
+	}
+	return c.EncryptBytes(value)
 }
 
 // DecryptBytes reverses EncryptBytes. Legacy unprefixed bytea data is treated

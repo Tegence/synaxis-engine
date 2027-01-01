@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -382,4 +383,102 @@ func TestFileStoreMCPClientReplaceSignIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertMCPClientReplaceContract(t, store, "file")
+}
+
+func assertMCPClientNameValidationContract(t *testing.T, store MCPClientStore, suffix string) {
+	t.Helper()
+	ctx := context.Background()
+	badNames := []string{
+		"App\nName",
+		"App\x00Name",
+		"App\x1bName",
+		"App\u0085Name",
+		"App\u202eName",
+		"App\u200bName",
+		"App\u2028Name",
+		"App\u2029Name",
+	}
+	for _, bad := range badNames {
+		if _, err := store.CreateMCPClient(ctx, MCPClient{Name: bad, Subject: "usr_name_" + suffix}); !errors.Is(err, ErrInvalidMCPClient) {
+			t.Fatalf("CreateMCPClient(%q) err = %v, want ErrInvalidMCPClient", bad, err)
+		}
+	}
+	client, err := store.CreateMCPClient(ctx, MCPClient{Name: "Clean Name " + suffix, Subject: "usr_name_" + suffix})
+	if err != nil {
+		t.Fatalf("CreateMCPClient clean: %v", err)
+	}
+	for _, bad := range badNames {
+		if _, err := store.UpdateMCPClient(ctx, MCPClient{ID: client.ID, Name: bad}, MCPClientPrecondition{ID: client.ID, Revision: client.Revision}); !errors.Is(err, ErrInvalidMCPClient) {
+			t.Fatalf("UpdateMCPClient(%q) err = %v, want ErrInvalidMCPClient", bad, err)
+		}
+	}
+}
+
+func TestFileStoreMCPClientNameValidationAndLegacyUnchangedName(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "accounts.json")
+	store, err := LoadFileStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertMCPClientNameValidationContract(t, store, "file")
+
+	// Legacy client with a control character already stored can still clear
+	// its attestor key without changing its name.
+	legacy, err := store.CreateMCPClient(ctx, MCPClient{
+		Name: "Legacy Client", Subject: "usr_legacy",
+		RuntimeAttestorPublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.mu.Lock()
+	for _, item := range store.mcpClients {
+		if item != nil && item.ID == legacy.ID {
+			item.Name = "Legacy\u200bClient"
+		}
+	}
+	if err := store.saveLocked(); err != nil {
+		store.mu.Unlock()
+		t.Fatal(err)
+	}
+	store.mu.Unlock()
+
+	cleared, err := store.UpdateMCPClient(ctx, MCPClient{
+		ID: legacy.ID, Name: "Legacy\u200bClient",
+		RuntimeAttestorPublicKey: "", runtimeAttestorKeySet: true,
+	}, MCPClientPrecondition{ID: legacy.ID, Revision: legacy.Revision})
+	if err != nil {
+		t.Fatalf("clearing attestor on legacy unchanged name failed: %v", err)
+	}
+	if cleared.RuntimeAttestorPublicKey != "" {
+		t.Fatalf("expected attestor cleared, got %q", cleared.RuntimeAttestorPublicKey)
+	}
+}
+
+func TestMCPClientConsoleRejectsDisallowedNameRunes(t *testing.T) {
+	mux, store, key, now, _ := newHostedControlConsole(t)
+	createRec := hostedNamespaceRequest(t, mux, key, now, "usr_owner", "owner", http.MethodPost, "/api/mcp-clients", `{"name":"Bad\u202eApp","subject":"usr_owner"}`)
+	if createRec.Code != http.StatusBadRequest {
+		t.Fatalf("POST disallowed name = %d: %s, want 400", createRec.Code, createRec.Body)
+	}
+	if !strings.Contains(createRec.Body.String(), "control or hidden formatting characters") {
+		t.Fatalf("unexpected POST error body: %s", createRec.Body)
+	}
+	okRec := hostedNamespaceRequest(t, mux, key, now, "usr_owner", "owner", http.MethodPost, "/api/mcp-clients", `{"name":"Good App","subject":"usr_owner"}`)
+	if okRec.Code != http.StatusCreated {
+		t.Fatalf("POST good name = %d: %s", okRec.Code, okRec.Body)
+	}
+	var dto mcpClientDTO
+	if err := json.Unmarshal(okRec.Body.Bytes(), &dto); err != nil {
+		t.Fatal(err)
+	}
+	patchRec := hostedNamespaceRequest(t, mux, key, now, "usr_owner", "owner", http.MethodPatch, "/api/mcp-clients/"+dto.ID, `{"name":"Bad\u200bName","revision":`+jsonNumber(dto.Revision)+`}`)
+	if patchRec.Code != http.StatusBadRequest {
+		t.Fatalf("PATCH disallowed name = %d: %s, want 400", patchRec.Code, patchRec.Body)
+	}
+	stored, ok := store.MCPClient(context.Background(), dto.ID)
+	if !ok || stored.Name != "Good App" {
+		t.Fatalf("stored client mutated = %+v ok=%v", stored, ok)
+	}
 }

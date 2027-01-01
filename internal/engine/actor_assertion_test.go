@@ -7,13 +7,17 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+var testActorJTISeq atomic.Int64
 
 func newActorVerifier(t *testing.T) (*PlatformActorVerifier, ed25519.PrivateKey, time.Time) {
 	t.Helper()
@@ -70,7 +74,7 @@ func actorClaimsForTest(now time.Time, method, requestPath string, body []byte) 
 		BodySHA256:  base64.RawURLEncoding.EncodeToString(hash[:]),
 		IssuedAt:    now.Unix(),
 		ExpiresAt:   now.Add(90 * time.Second).Unix(),
-		JTI:         "assertion_123",
+		JTI:         fmt.Sprintf("assertion_%d", testActorJTISeq.Add(1)),
 	}
 }
 
@@ -101,6 +105,11 @@ func TestPlatformActorVerifierBindsEveryRequestAttribute(t *testing.T) {
 	}
 	if got := readRequestTestBody(t, request); !bytes.Equal(got, body) {
 		t.Fatalf("handler body=%q, want signed body=%q", got, body)
+	}
+	// Exact JTI replay inside the lifetime must be rejected.
+	replayReq := actorRequest(http.MethodPost, "/api/servers", body, request.Header.Get(platformActorAssertionHeader))
+	if _, err := verifier.VerifyRequest(replayReq); !errors.Is(err, ErrInvalidPlatformActorAssertion) {
+		t.Fatalf("replayed actor assertion accepted: %v", err)
 	}
 }
 
@@ -322,7 +331,16 @@ func TestHostedConsoleRequiresMachineTokenAndActorAssertion(t *testing.T) {
 		})
 	}
 
-	authorized, ok := api.authorize(valid)
+	if _, ok := api.authorize(valid); ok {
+		t.Fatal("replayed assertion was unexpectedly authorized")
+	}
+
+	freshClaims := actorClaimsForTest(now, http.MethodGet, "/api/gateway", nil)
+	freshAssertion := signActorAssertionForTest(t, privateKey, freshClaims)
+	fresh := actorRequest(http.MethodGet, "/api/gateway", nil, freshAssertion)
+	fresh.Header.Set("Authorization", "Bearer machine-token")
+	fresh.Header.Set("X-Synaxis-User-ID", "usr_spoof")
+	authorized, ok := api.authorize(fresh)
 	if !ok {
 		t.Fatal("valid assertion was not authorized")
 	}
@@ -408,6 +426,7 @@ func TestPlatformServiceActorAllowsOnlyExactControlV1ServiceRoutes(t *testing.T)
 		{name: "meta", method: http.MethodGet, path: "/control/v1/meta"},
 		{name: "run correlations", method: http.MethodGet, path: "/control/v1/run-correlations"},
 		{name: "lifecycle state", method: http.MethodGet, path: clientPath + "/lifecycle-state"},
+		{name: "connections", method: http.MethodGet, path: clientPath + "/connections"},
 		{name: "activation snapshot", method: http.MethodGet, path: clientPath + "/activation-snapshot"},
 		{name: "bind profile", method: http.MethodPut, path: clientPath + "/profile-binding", body: bindingBody},
 		{name: "unbind profile", method: http.MethodDelete, path: clientPath + "/profile-binding", body: []byte(`{"revision":2}`)},
@@ -448,6 +467,7 @@ func TestPlatformServiceActorAllowsOnlyExactControlV1ServiceRoutes(t *testing.T)
 		{name: "wrong binding method", method: http.MethodPost, path: clientPath + "/profile-binding"},
 		{name: "wrong snapshot method", method: http.MethodPost, path: clientPath + "/activation-snapshot"},
 		{name: "wrong lifecycle method", method: http.MethodPost, path: clientPath + "/lifecycle-state"},
+		{name: "wrong connections method", method: http.MethodPost, path: clientPath + "/connections"},
 		{name: "unsafe lifecycle identifier", method: http.MethodGet, path: "/control/v1/mcp-clients/mcpcli~123/lifecycle-state"},
 		{name: "extra lifecycle segment", method: http.MethodGet, path: clientPath + "/lifecycle-state/extra"},
 		{name: "wrong meta method", method: http.MethodPost, path: "/control/v1/meta"},
@@ -464,6 +484,54 @@ func TestPlatformServiceActorAllowsOnlyExactControlV1ServiceRoutes(t *testing.T)
 			candidate.Role = "service"
 			_, err := verifier.VerifyRequest(actorRequest(test.method, test.path, nil, signActorAssertionForTest(t, privateKey, candidate)))
 			if !errors.Is(err, ErrInvalidPlatformActorAssertion) {
+				t.Fatalf("service %s assertion error=%v, want invalid assertion", test.name, err)
+			}
+		})
+	}
+}
+
+func TestPlatformServiceActorAllowsOnlyWorkspaceApprovalDecisions(t *testing.T) {
+	verifier, privateKey, now := newActorVerifier(t)
+	for _, allowed := range []struct {
+		name string
+		path string
+	}{
+		{name: "approve prefixed", path: "/api/approvals/prk_123/approve"},
+		{name: "deny raw", path: "/api/approvals/abc123/deny"},
+	} {
+		t.Run(allowed.name, func(t *testing.T) {
+			claims := actorClaimsForTest(now, http.MethodPost, allowed.path, nil)
+			claims.UserID = platformServiceActorID
+			claims.Role = "service"
+			actor, err := verifier.VerifyRequest(actorRequest(http.MethodPost, allowed.path, nil, signActorAssertionForTest(t, privateKey, claims)))
+			if err != nil {
+				t.Fatalf("verify %s service assertion: %v", allowed.name, err)
+			}
+			if actor.UserID != platformServiceActorID || actor.Role != "service" {
+				t.Fatalf("service actor = %+v", actor)
+			}
+		})
+	}
+
+	for _, test := range []struct {
+		name   string
+		method string
+		path   string
+	}{
+		{name: "get approval", method: http.MethodGet, path: "/api/approvals/prk_123/approve"},
+		{name: "private approval", method: http.MethodPost, path: "/api/approvals/private_0123456789abcdef0123456789abcdef/approve"},
+		{name: "private prefixed approval", method: http.MethodPost, path: "/api/approvals/prk_private_0123456789abcdef0123456789abcdef/deny"},
+		{name: "always-allow", method: http.MethodPost, path: "/api/approvals/prk_123/always-allow"},
+		{name: "approve-retry", method: http.MethodPost, path: "/api/approvals/prk_123/approve-retry"},
+		{name: "list approvals", method: http.MethodGet, path: "/api/approvals"},
+		{name: "extra segment", method: http.MethodPost, path: "/api/approvals/prk_123/approve/extra"},
+		{name: "unsafe id", method: http.MethodPost, path: "/api/approvals/prk~123/approve"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			claims := actorClaimsForTest(now, test.method, test.path, nil)
+			claims.UserID = platformServiceActorID
+			claims.Role = "service"
+			if _, err := verifier.VerifyRequest(actorRequest(test.method, test.path, nil, signActorAssertionForTest(t, privateKey, claims))); !errors.Is(err, ErrInvalidPlatformActorAssertion) {
 				t.Fatalf("service %s assertion error=%v, want invalid assertion", test.name, err)
 			}
 		})

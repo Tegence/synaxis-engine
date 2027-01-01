@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -35,11 +36,12 @@ var ErrInvalidPlatformActorAssertion = errors.New("invalid Platform actor assert
 // context: handlers must never recover identity from user-controlled headers.
 // Connection-namespace ACL enforcement will consume this value directly.
 type PlatformActor struct {
-	InspectionEventID string
-	WorkSubjects      string
-	WorkspaceID       string
-	UserID            string
-	Role              string
+	InspectionEventID          string
+	InspectionExcludedSubjects string
+	WorkSubjects               string
+	WorkspaceID                string
+	UserID                     string
+	Role                       string
 }
 
 type platformActorContextKey struct{}
@@ -57,12 +59,40 @@ func withPlatformActor(ctx context.Context, actor PlatformActor) context.Context
 
 // PlatformActorVerifier validates the short-lived Ed25519 assertions sent by
 // the hosted Platform. The Engine holds only the public key and fails closed
-// when any request binding differs.
+// when any request binding differs or a JTI is replayed within its lifetime.
 type PlatformActorVerifier struct {
 	workspaceID string
 	audience    string
 	publicKey   ed25519.PublicKey
 	now         func() time.Time
+	mu          sync.Mutex
+	seenJTI     map[string]int64
+}
+
+const maxSeenActorJTIs = 8192
+
+func (v *PlatformActorVerifier) recordJTI(jti string, expiresAt, nowUnix int64) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.seenJTI == nil {
+		v.seenJTI = make(map[string]int64)
+	}
+	if exp, exists := v.seenJTI[jti]; exists && exp > nowUnix {
+		return false
+	}
+	if len(v.seenJTI) >= 128 {
+		for id, exp := range v.seenJTI {
+			if exp <= nowUnix {
+				delete(v.seenJTI, id)
+			}
+		}
+	}
+	if len(v.seenJTI) >= maxSeenActorJTIs {
+		// Fail closed under flood rather than allowing unbounded memory or replay.
+		return false
+	}
+	v.seenJTI[jti] = expiresAt
+	return true
 }
 
 type actorAssertionHeader struct {
@@ -71,19 +101,20 @@ type actorAssertionHeader struct {
 }
 
 type actorAssertionClaims struct {
-	InspectionEventID string `json:"inspection_event,omitempty"`
-	WorkSubjects      string `json:"work_subjects,omitempty"`
-	Issuer            string `json:"iss"`
-	Audience          string `json:"aud"`
-	WorkspaceID       string `json:"workspace_id"`
-	UserID            string `json:"user_id"`
-	Role              string `json:"role"`
-	Method            string `json:"method"`
-	Path              string `json:"path"`
-	BodySHA256        string `json:"body_sha256"`
-	IssuedAt          int64  `json:"iat"`
-	ExpiresAt         int64  `json:"exp"`
-	JTI               string `json:"jti"`
+	InspectionEventID          string `json:"inspection_event,omitempty"`
+	InspectionExcludedSubjects string `json:"inspection_excluded_subjects,omitempty"`
+	WorkSubjects               string `json:"work_subjects,omitempty"`
+	Issuer                     string `json:"iss"`
+	Audience                   string `json:"aud"`
+	WorkspaceID                string `json:"workspace_id"`
+	UserID                     string `json:"user_id"`
+	Role                       string `json:"role"`
+	Method                     string `json:"method"`
+	Path                       string `json:"path"`
+	BodySHA256                 string `json:"body_sha256"`
+	IssuedAt                   int64  `json:"iat"`
+	ExpiresAt                  int64  `json:"exp"`
+	JTI                        string `json:"jti"`
 }
 
 // NewPlatformActorVerifier configures hosted request verification. audience
@@ -147,11 +178,20 @@ func (v *PlatformActorVerifier) VerifyRequest(r *http.Request) (PlatformActor, e
 	if subtle.ConstantTimeCompare(wantHash, gotHash[:]) != 1 {
 		return PlatformActor{}, ErrInvalidPlatformActorAssertion
 	}
+	nowFn := time.Now
+	if v.now != nil {
+		nowFn = v.now
+	}
+	if !v.recordJTI(claims.JTI, claims.ExpiresAt, nowFn().UTC().Unix()) {
+		return PlatformActor{}, ErrInvalidPlatformActorAssertion
+	}
 	return PlatformActor{
-		InspectionEventID: claims.InspectionEventID, WorkSubjects: claims.WorkSubjects,
-		WorkspaceID: claims.WorkspaceID,
-		UserID:      claims.UserID,
-		Role:        claims.Role,
+		InspectionEventID:          claims.InspectionEventID,
+		InspectionExcludedSubjects: claims.InspectionExcludedSubjects,
+		WorkSubjects:               claims.WorkSubjects,
+		WorkspaceID:                claims.WorkspaceID,
+		UserID:                     claims.UserID,
+		Role:                       claims.Role,
 	}, nil
 }
 
@@ -199,6 +239,9 @@ func validActorClaims(claims actorAssertionClaims, verifier *PlatformActorVerifi
 	if !validWorkSubjects(claims.WorkSubjects, claims.Method, claims.Path) {
 		return false
 	}
+	if !validInspectionExcludedSubjects(claims.InspectionExcludedSubjects, claims.Role, claims.Method, claims.Path) {
+		return false
+	}
 	if claims.InspectionEventID != "" && (!validActorIdentifier(claims.InspectionEventID) || (claims.Role != "owner" && claims.Role != "admin") || !validInspectionRead(claims.Method, claims.Path)) {
 		return false
 	}
@@ -239,7 +282,9 @@ func validActorClaims(claims actorAssertionClaims, verifier *PlatformActorVerifi
 // checks cannot accidentally use it to mutate connections or approvals.
 func platformServiceControlRoute(method, requestPath string) bool {
 	switch {
-	case method == http.MethodPost && requestPath == "/api/oauth/revoke-all":
+	case method == http.MethodPost && (requestPath == "/api/oauth/revoke-all" || requestPath == "/api/oauth/apps/disconnect"):
+		return true
+	case method == http.MethodGet && requestPath == "/api/oauth/apps":
 		return true
 	case method == http.MethodPut && requestPath == "/api/usage/grant":
 		return true
@@ -251,6 +296,8 @@ func platformServiceControlRoute(method, requestPath string) bool {
 		return true
 	case method == http.MethodPost && platformServiceLibraryPublicationClaimRoute(requestPath):
 		return true
+	case method == http.MethodPost && platformServiceApprovalDecisionRoute(requestPath):
+		return true
 	case platformServiceControlV1Route(method, requestPath):
 		return true
 	default:
@@ -258,17 +305,42 @@ func platformServiceControlRoute(method, requestPath string) bool {
 	}
 }
 
+// platformServiceApprovalDecisionRoute allows the hosted Platform service
+// principal to commit signature-verified Slack Approve/Deny decisions on
+// non-private workspace approvals. Private browser approvals, standing
+// allowances, and retry approvals stay human-only.
+func platformServiceApprovalDecisionRoute(requestPath string) bool {
+	if !strings.HasPrefix(requestPath, "/api/approvals/") {
+		return false
+	}
+	parts := strings.Split(strings.TrimPrefix(requestPath, "/"), "/")
+	if len(parts) != 4 || parts[0] != "api" || parts[1] != "approvals" {
+		return false
+	}
+	id, action := parts[2], parts[3]
+	if action != "approve" && action != "deny" {
+		return false
+	}
+	if !validActorIdentifier(id) || strings.HasPrefix(internalApprovalID(id), "private_") {
+		return false
+	}
+	return true
+}
+
 // platformServiceControlV1Route is the /control/v1 counterpart of the closed
 // service allowlist above. The service principal receives version discovery,
 // the sanitized run-correlation feed, per-client operations that a hosted
-// control plane performs from background jobs (reading lifecycle state or an
-// activation snapshot, installing or clearing an opaque profile binding, and
+// control plane performs from background jobs (reading lifecycle state, what a
+// client's connections can do now or an activation snapshot, installing or clearing an opaque profile binding, and
 // minting a workload client's short-lived token), and the subject-scoped
 // Library group (member artifact reads and exact-version grant management,
 // each one exact operation per route). It still cannot list, register,
 // rename, reset, or revoke clients.
 func platformServiceControlV1Route(method, requestPath string) bool {
 	if method == http.MethodPost && knowledgeCredentialRoute(requestPath) {
+		return true
+	}
+	if method == http.MethodDelete && knowledgeSourcePurgeRoute(requestPath) {
 		return true
 	}
 	if method == http.MethodPost && requestPath == "/control/v1/workload-clients" {
@@ -285,11 +357,19 @@ func platformServiceControlV1Route(method, requestPath string) bool {
 		if parts[2] == "subjects" && len(parts) == 5 && parts[4] == "access" && method == http.MethodPut {
 			return true
 		}
+		if parts[2] == "subjects" && len(parts) == 5 && parts[4] == "connections" && method == http.MethodGet {
+			return true
+		}
 	}
 	if requestPath == "/control/v1/connection-grants" && method == http.MethodGet {
 		return true
 	}
 	if method == http.MethodPut && platformServiceControlMCPClientRoute(requestPath, "personal-connections") {
+		return true
+	}
+	// A workload client's egress mark and its own parked approvals
+	// (egress_policy_control.go).
+	if platformServiceControlEgressRoute(method, requestPath) {
 		return true
 	}
 	// Caller-delegated connections and Library artifact erasure: create one
@@ -318,6 +398,8 @@ func platformServiceControlV1Route(method, requestPath string) bool {
 	case method == http.MethodGet && requestPath == controlV1PathPrefix+"run-correlations":
 		return true
 	case method == http.MethodGet && platformServiceControlMCPClientRoute(requestPath, "lifecycle-state"):
+		return true
+	case method == http.MethodGet && platformServiceControlMCPClientRoute(requestPath, "connections"):
 		return true
 	case method == http.MethodGet && platformServiceControlMCPClientRoute(requestPath, "activation-snapshot"):
 		return true
@@ -531,4 +613,34 @@ func knowledgeCredentialRoute(path string) bool {
 		return false
 	}
 	return knowledgeSourceID.MatchString(strings.TrimSuffix(strings.TrimPrefix(path, prefix), suffix))
+}
+
+func knowledgeSourcePurgeRoute(path string) bool {
+	const prefix = "/control/v1/knowledge/sources/"
+	if !strings.HasPrefix(path, prefix) {
+		return false
+	}
+	source := strings.TrimPrefix(path, prefix)
+	return !strings.Contains(source, "/") && knowledgeSourceID.MatchString(source)
+}
+
+// platformServiceControlEgressRoute admits the egress mark (GET, PUT) and the
+// client approval routes: list (GET), cancel (POST) and one decision (POST
+// approve|deny). Every dynamic segment is an actor identifier.
+func platformServiceControlEgressRoute(method, requestPath string) bool {
+	parts := strings.Split(strings.TrimPrefix(requestPath, "/"), "/")
+	if len(parts) < 5 || parts[0] != "control" || parts[1] != "v1" || parts[2] != "mcp-clients" || !validActorIdentifier(parts[3]) {
+		return false
+	}
+	switch {
+	case len(parts) == 5 && parts[4] == "egress-policy":
+		return method == http.MethodGet || method == http.MethodPut
+	case len(parts) == 5 && parts[4] == "approvals":
+		return method == http.MethodGet
+	case len(parts) == 6 && parts[4] == "approvals" && parts[5] == "cancel":
+		return method == http.MethodPost
+	case len(parts) == 7 && parts[4] == "approvals" && validActorIdentifier(parts[5]) && (parts[6] == "approve" || parts[6] == "deny"):
+		return method == http.MethodPost
+	}
+	return false
 }

@@ -6,7 +6,23 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
+
+func hasUnsafeMemberSkillSingleLine(s string) bool {
+	return hasUnsafeLibrarySingleLine(s)
+}
+
+func hasUnsafeMemberSkillMultiline(s string) bool {
+	return hasUnsafeLibraryMultiline(s)
+}
+
+func validateMemberSkillInstructions(instructions string) error {
+	if !utf8.ValidString(instructions) || strings.TrimSpace(instructions) == "" || strings.ContainsRune(instructions, 0) || len(instructions) > libraryMaxContentBytes {
+		return errors.New("skill instructions must be non-empty valid UTF-8 without NUL bytes and within size limits")
+	}
+	return nil
+}
 
 var ErrLibraryMemberSkillAccess = errors.New("private skill access is not permitted")
 var ErrLibraryMemberSkillConflict = errors.New("skill has changed; reload before editing")
@@ -22,6 +38,7 @@ type LibraryMemberSkillRequest struct {
 	RecipientRef      string     `json:"recipientRef,omitempty"`
 	RecipientSubjects []string   `json:"recipientSubjects,omitempty"`
 	ExpiresAt         *time.Time `json:"expiresAt,omitempty"`
+	ClearExpiry       bool       `json:"clearExpiry,omitempty"`
 	Revision          int64      `json:"revision,omitempty"`
 	Operation         string     `json:"operation"`
 	Subject           string     `json:"-"`
@@ -88,10 +105,16 @@ func validateMemberSkillRequest(r LibraryMemberSkillRequest) error {
 	switch r.Operation {
 	case "list":
 	case "create":
-		if strings.TrimSpace(r.Name) == "" {
-			return errors.New("skill name is required")
+		if err := validateLibrarySkillNameUpdate(r.Name); err != nil {
+			return err
 		}
-	case "get", "version", "bind", "unbind", "shares", "share", "revoke-share":
+		if hasUnsafeMemberSkillSingleLine(strings.TrimSpace(r.Name)) {
+			return errors.New("skill name must not contain control or hidden formatting characters")
+		}
+		if err := validateMemberSkillInstructions(r.Instructions); err != nil {
+			return err
+		}
+	case "get", "version", "bind", "unbind", "shares", "share", "update-share", "revoke-share":
 		if r.SkillID == "" {
 			return errors.New("skill ID is required")
 		}
@@ -100,6 +123,33 @@ func validateMemberSkillRequest(r LibraryMemberSkillRequest) error {
 	}
 	if r.Operation == "revoke-share" && (r.GrantID == "" || r.Revision < 1) {
 		return ErrLibraryMemberSkillAccess
+	}
+	if r.Operation == "update-share" {
+		if r.GrantID == "" || r.Revision < 1 {
+			return ErrLibraryMemberSkillAccess
+		}
+		if r.ExpiresAt != nil && r.ClearExpiry {
+			return errors.New("cannot set and clear share expiry at the same time")
+		}
+		if r.VersionID == "" && r.ExpiresAt == nil && !r.ClearExpiry {
+			return errors.New("at least one share change is required")
+		}
+	}
+	if r.Operation == "version" {
+		if r.Name != "" {
+			if err := validateLibrarySkillNameUpdate(r.Name); err != nil {
+				return err
+			}
+			if hasUnsafeMemberSkillSingleLine(strings.TrimSpace(r.Name)) {
+				return errors.New("skill name must not contain control or hidden formatting characters")
+			}
+		}
+		if err := validateMemberSkillInstructions(r.Instructions); err != nil {
+			return err
+		}
+		if !utf8.ValidString(r.Changelog) || len(r.Changelog) > libraryMaxChangelogBytes || hasUnsafeMemberSkillMultiline(r.Changelog) {
+			return errors.New("skill version note must be valid UTF-8 without control or hidden formatting characters and within size limits")
+		}
 	}
 	if r.Operation == "version" && r.BaseVersionID == "" {
 		return errors.New("base version ID is required")
@@ -114,7 +164,12 @@ func validateMemberSkillRequest(r LibraryMemberSkillRequest) error {
 		return errors.New("binding ID is required")
 	}
 	if r.Description != nil {
-		return validateLibrarySkillDescriptionUpdate(*r.Description)
+		if err := validateLibrarySkillDescriptionUpdate(*r.Description); err != nil {
+			return err
+		}
+		if hasUnsafeMemberSkillMultiline(*r.Description) {
+			return errors.New("skill description must not contain control or hidden formatting characters")
+		}
 	}
 	return nil
 }
@@ -134,10 +189,15 @@ func memberSkillVersion(r LibraryMemberSkillRequest) LibrarySkillVersion {
 	return LibrarySkillVersion{SkillID: r.SkillID, Content: r.Instructions, Changelog: r.Changelog, CreatedBy: r.Subject}
 }
 func memberSkillBundle(r LibraryMemberSkillRequest) *LibrarySkillBundle {
-	if r.Description == nil {
+	trimmedName := strings.TrimSpace(r.Name)
+	if r.Description == nil && trimmedName == "" {
 		return nil
 	}
-	return &LibrarySkillBundle{SkillDescription: r.Description}
+	b := &LibrarySkillBundle{SkillDescription: r.Description}
+	if trimmedName != "" {
+		b.SkillName = &trimmedName
+	}
+	return b
 }
 func memberSkillBinding(r LibraryMemberSkillRequest) LibrarySkillBinding {
 	return LibrarySkillBinding{SkillID: r.SkillID, ScopeKind: LibraryScopeAgentSurface, ScopeID: r.AgentSurfaceID, Mode: LibraryBindingModePin, PinnedVersionID: r.VersionID, CreatedBy: r.Subject}
@@ -154,6 +214,7 @@ func memberSkillVersionDTO(v LibrarySkillVersion, body bool) LibraryMemberSkillV
 // The projection consumes one storage snapshot. Assigned skills expose only
 // actually bound versions, never an unassigned head or unrelated bindings.
 func memberSkillProjection(r LibraryMemberSkillRequest, skills []LibrarySkill, versions []LibrarySkillVersion, bindings []LibrarySkillBinding, clients []MCPClient, grants []LibrarySkillGrant) (LibraryMemberSkillResponse, error) {
+	now := time.Now().UTC()
 	out := LibraryMemberSkillResponse{Skills: []LibraryMemberSkill{}, CanCreate: true}
 	allowed := map[string]bool{}
 	for _, c := range clients {
@@ -185,7 +246,7 @@ func memberSkillProjection(r LibraryMemberSkillRequest, skills []LibrarySkill, v
 		}
 		if s.Private && !own {
 			for _, g := range grants {
-				if skillGrantAllows(g, s.ID, "", r.Subject, time.Now().UTC()) {
+				if skillGrantAllows(g, s.ID, "", r.Subject, now) {
 					if v, ok := byID[g.VersionID]; ok && v.SkillID == s.ID {
 						visible[v.ID] = v
 						item.Access = "shared"
@@ -199,7 +260,7 @@ func memberSkillProjection(r LibraryMemberSkillRequest, skills []LibrarySkill, v
 			}
 		}
 		for _, b := range bindings {
-			if !skillBindingGrantAllowed(b, grants, clients, time.Now().UTC()) || b.SkillID != s.ID || b.ScopeKind != LibraryScopeAgentSurface || !allowed[b.ScopeID] {
+			if !skillBindingGrantAllowed(b, grants, clients, now) || b.SkillID != s.ID || b.ScopeKind != LibraryScopeAgentSurface || !allowed[b.ScopeID] {
 				continue
 			}
 			var v LibrarySkillVersion

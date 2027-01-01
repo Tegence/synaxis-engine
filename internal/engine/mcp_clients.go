@@ -373,6 +373,16 @@ func validateMCPClientName(value string) error {
 	return nil
 }
 
+func validateMCPClientNameForWrite(value string) error {
+	if err := validateMCPClientName(value); err != nil {
+		return err
+	}
+	if hasDisallowedSingleLineRunes(value) {
+		return fmt.Errorf("%w: name must be one line without control or hidden formatting characters", ErrInvalidMCPClient)
+	}
+	return nil
+}
+
 func validateMCPClientSubject(value string) error {
 	if !validActorIdentifier(value) || value == platformServiceActorID {
 		return fmt.Errorf("%w: subject is invalid", ErrInvalidMCPClient)
@@ -520,7 +530,7 @@ func prepareMCPClientForCreate(client *MCPClient) error {
 		client.ID = newMCPClientID()
 	}
 	client.Name = strings.TrimSpace(client.Name)
-	if err := validateMCPClientName(client.Name); err != nil {
+	if err := validateMCPClientNameForWrite(client.Name); err != nil {
 		return err
 	}
 	client.Slug = normalizeMCPClientSlug(client.Slug)
@@ -1041,7 +1051,11 @@ func (s *FileStore) UpdateMCPClient(_ context.Context, update MCPClient, precond
 		return MCPClient{}, ErrMCPClientRevoked
 	}
 	name := strings.TrimSpace(update.Name)
-	if err := validateMCPClientName(name); err != nil {
+	if name != client.Name {
+		if err := validateMCPClientNameForWrite(name); err != nil {
+			return MCPClient{}, err
+		}
+	} else if err := validateMCPClientName(name); err != nil {
 		return MCPClient{}, err
 	}
 	if update.Subject != "" && strings.TrimSpace(update.Subject) != client.Subject {
@@ -1222,12 +1236,27 @@ func (s *FileStore) ResetMCPClientOAuthClient(_ context.Context, id string, prec
 		return MCPClient{}, ErrMCPClientRevoked
 	}
 	before := copyMCPClient(*client)
+	now := time.Now().UTC()
 	client.OAuthClientID = ""
 	client.Epoch = newEpoch()
 	client.Revision++
-	client.UpdatedAt = time.Now().UTC()
+	client.UpdatedAt = now
+	resetIDs := map[string]bool{client.ID: true}
+	beforeCollabs := make(map[string]*libraryCollaborationState)
+	for artID, collab := range s.libraryCollaborations {
+		if collab == nil {
+			continue
+		}
+		orig := cloneCollaborationState(collab)
+		if revokeClientCollaborationGrants(collab, resetIDs, "engine", now) {
+			beforeCollabs[artID] = &orig
+		}
+	}
 	if err := s.saveLocked(); err != nil {
 		*client = before
+		for artID, orig := range beforeCollabs {
+			s.libraryCollaborations[artID] = orig
+		}
 		return MCPClient{}, err
 	}
 	return copyMCPClient(*client), nil
@@ -1296,8 +1325,10 @@ func (s *FileStore) RevokeMCPClient(_ context.Context, id, revokedBy string, pre
 			before[linked] = copyMCPClient(*linked)
 		}
 	}
-	now := time.Now().UTC()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	revokedIDs := make(map[string]bool, len(before))
 	for linked := range before {
+		revokedIDs[linked.ID] = true
 		linked.Status = MCPClientStatusRevoked
 		linked.Epoch = newEpoch()
 		linked.Revision++
@@ -1305,9 +1336,116 @@ func (s *FileStore) RevokeMCPClient(_ context.Context, id, revokedBy string, pre
 		linked.RevokedAt = &now
 		linked.RevokedBy = revokedBy
 	}
-	if err := s.saveLocked(); err != nil {
+	grantRevoker := revokedBy
+	if grantRevoker == "" {
+		grantRevoker = "engine"
+	}
+	ownedByRevoked := make(map[string]bool)
+	for _, memory := range s.libraryMemories {
+		if memory != nil && revokedIDs[memory.AgentSurfaceID] {
+			ownedByRevoked[memory.ID] = true
+		}
+	}
+	revokedGrants := make(map[*LibraryMemoryGrant]LibraryMemoryGrant)
+	for _, grant := range s.libraryMemoryGrants {
+		if grant != nil && grant.RevokedAt.IsZero() && (revokedIDs[grant.AgentSurfaceID] || ownedByRevoked[grant.MemoryID]) {
+			revokedGrants[grant] = copyLibraryMemoryGrant(*grant)
+			grant.RevokedBy = grantRevoker
+			grant.RevokedAt = now
+		}
+	}
+	revokedArtifactGrants := make(map[*LibraryArtifactGrant]LibraryArtifactGrant)
+	for _, grant := range s.libraryArtifactGrants {
+		if grant != nil && grant.RevokedAt.IsZero() && revokedIDs[grant.AgentSurfaceID] {
+			revokedArtifactGrants[grant] = copyLibraryArtifactGrant(*grant)
+			grant.RevokedBy = grantRevoker
+			grant.RevokedAt = now
+		}
+	}
+	beforeCollabs := make(map[string]*libraryCollaborationState)
+	for artID, collab := range s.libraryCollaborations {
+		if collab == nil {
+			continue
+		}
+		orig := cloneCollaborationState(collab)
+		if revokeClientCollaborationGrants(collab, revokedIDs, grantRevoker, now) {
+			beforeCollabs[artID] = &orig
+		}
+	}
+	beforeBindings := copyLibrarySkillBindings(s.librarySkillBindings)
+	beforeBindingGenerations := copyLibrarySkillBindingGenerations(s.librarySkillBindingGenerations)
+	affectedSkillSet := make(map[string]struct{})
+	keptBindings := make([]*LibrarySkillBinding, 0, len(s.librarySkillBindings))
+	for _, binding := range s.librarySkillBindings {
+		if binding != nil && binding.ScopeKind == LibraryScopeAgentSurface && revokedIDs[binding.ScopeID] && !isBuiltInLibrarySkillID(binding.SkillID) {
+			affectedSkillSet[binding.SkillID] = struct{}{}
+			continue
+		}
+		keptBindings = append(keptBindings, binding)
+	}
+	beforeEgress := make(map[string]string)
+	beforeEgressRevs := make(map[string]int64)
+	for revokedID := range revokedIDs {
+		if policy, ok := s.mcpClientEgress[revokedID]; ok {
+			beforeEgress[revokedID] = policy
+			delete(s.mcpClientEgress, revokedID)
+		}
+		if rev, ok := s.mcpClientEgressRevisions[revokedID]; ok {
+			beforeEgressRevs[revokedID] = rev
+			delete(s.mcpClientEgressRevisions, revokedID)
+		}
+	}
+	restoreRevocation := func() {
 		for linked, original := range before {
 			*linked = original
+		}
+		for grant, original := range revokedGrants {
+			*grant = original
+		}
+		for grant, original := range revokedArtifactGrants {
+			*grant = original
+		}
+		for artID, orig := range beforeCollabs {
+			s.libraryCollaborations[artID] = orig
+		}
+		for revokedID, policy := range beforeEgress {
+			if s.mcpClientEgress == nil {
+				s.mcpClientEgress = map[string]string{}
+			}
+			s.mcpClientEgress[revokedID] = policy
+		}
+		for revokedID, rev := range beforeEgressRevs {
+			if s.mcpClientEgressRevisions == nil {
+				s.mcpClientEgressRevisions = map[string]int64{}
+			}
+			s.mcpClientEgressRevisions[revokedID] = rev
+		}
+		s.librarySkillBindings = beforeBindings
+		s.librarySkillBindingGenerations = beforeBindingGenerations
+	}
+	if len(affectedSkillSet) > 0 {
+		s.librarySkillBindings = keptBindings
+		for skillID := range affectedSkillSet {
+			if _, err := s.bumpLibrarySkillBindingGenerationLocked(skillID); err != nil {
+				restoreRevocation()
+				return MCPClient{}, err
+			}
+		}
+	}
+	revokedLeases := make(map[*LibraryMCPClientSkillAuthoringLease]LibraryMCPClientSkillAuthoringLease)
+	for _, lease := range s.libraryMCPClientSkillAuthoringLeases {
+		if lease != nil && revokedIDs[lease.MCPClientID] && lease.RevokedAt == nil {
+			revokedLeases[lease] = copyLibraryMCPClientSkillAuthoringLease(*lease)
+			revokedAt := now
+			lease.RevokedAt = &revokedAt
+			lease.RevokedBy = grantRevoker
+			lease.UpdatedAt = now
+		}
+	}
+	if err := s.saveLocked(); err != nil {
+		restoreRevocation()
+		for lease, original := range revokedLeases {
+			*lease = original
 		}
 		return MCPClient{}, err
 	}

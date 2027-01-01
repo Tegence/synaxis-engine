@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"log"
 	"time"
 )
 
@@ -120,6 +121,69 @@ func (g *Gateway) PutMemberCredentialLocked(ctx context.Context, credential Memb
 		credential.UpdatedAt = time.Now().UTC()
 	}
 	return store.PutMemberCredential(ctx, credential)
+}
+
+// DeleteMemberCredentialLocked deletes a member's credential under the same
+// lock as that member's token refresh, so a refresh already in flight cannot
+// resurrect a disconnected credential.
+func (g *Gateway) DeleteMemberCredentialLocked(ctx context.Context, account, subject string) error {
+	store, ok := g.memberCredentialStore()
+	if !ok {
+		return errors.New("member credentials are not supported by this store")
+	}
+	lock, err := g.lockCredential(ctx, refreshLockKey(account, subject))
+	if err != nil {
+		return err
+	}
+	defer lock.unlock()
+	return store.DeleteMemberCredential(ctx, account, subject)
+}
+
+// cleanupMemberCredentialAccess cancels parked tool calls, revokes client
+// standing allowances, and withdraws active one-time retry approvals tied to
+// subject's credential for accountName so reconnecting later requires fresh
+// consent.
+func (g *Gateway) cleanupMemberCredentialAccess(ctx context.Context, accountName, subject, actor, cancelNote string) {
+	if accountName == "" || subject == "" {
+		return
+	}
+	cleanupCtx, cancel := approvalWriteContext(ctx)
+	defer cancel()
+	if actor == "" {
+		actor = endpointCleanupActor(ctx)
+	}
+	if clientsStore, ok := g.mcpClientStore(); ok {
+		clients, err := clientsStore.MCPClients(cleanupCtx)
+		if err != nil {
+			log.Printf("engine: list MCP clients for member credential cleanup on %q: %v", accountName, err)
+		} else {
+			for _, client := range clients {
+				if client.Subject != subject || client.Slug == "" {
+					continue
+				}
+				if _, err := g.CancelEndpointApprovalsWhere(cleanupCtx, client.Slug, actor, cancelNote, func(call PendingCall) bool {
+					return call.Account == accountName
+				}); err != nil {
+					log.Printf("engine: cancel pending approvals for %s/%s: %v", client.Slug, accountName, err)
+				}
+				if err := g.revokeAccountAllowances(cleanupCtx, accountName, func(a ApprovalAllowance) bool {
+					return a.EndpointKind == endpointKindClient && a.Connector == client.Slug
+				}); err != nil {
+					log.Printf("engine: revoke standing allowances for %s/%s: %v", client.Slug, accountName, err)
+				}
+			}
+		}
+	}
+	if _, err := g.CancelAccountApprovalsWhere(cleanupCtx, accountName, actor, cancelNote, func(call PendingCall) bool {
+		return call.CallerSubject == subject
+	}); err != nil {
+		log.Printf("engine: cancel caller pending approvals for %q: %v", accountName, err)
+	}
+	if withdrawer, ok := g.store.(callerAccountRetryWithdrawer); ok {
+		if _, err := withdrawer.WithdrawCallerAccountRetries(cleanupCtx, subject, accountName, time.Now().UTC()); err != nil {
+			log.Printf("engine: withdraw retry approvals for %q: %v", accountName, err)
+		}
+	}
 }
 
 // refreshLockKey is the account's own lock for its credential, and a

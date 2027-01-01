@@ -680,19 +680,22 @@ func refreshAllowed(ctx context.Context, clientID string) bool {
 
 // consentPageData is the self-hosted consent page's view. A CIMD client is
 // shown by the hostname of its client_id, which the client cannot fake, with
-// its self-asserted name beside it (Sections 10.6 and 10.10). MCP's security
+// its self-asserted name beside it (Sections 10.6 and 10.10). A registered
+// client has only where it returns to. MCP's security
 // considerations also require the redirect hostname to be shown and a warning
 // when the app returns to a loopback address.
 func consentPageData(client *cimdClient, clientID, redirectURI, resource string, fields map[string]string, errMsg string) map[string]any {
 	data := map[string]any{"Client": clientID, "Resource": resource, "Fields": fields, "Err": errMsg}
-	if client == nil {
-		return data
+	if client != nil {
+		data["ClientHost"] = client.host
+		data["ClientName"] = client.name
 	}
-	data["ClientHost"] = client.host
-	data["ClientName"] = client.name
 	if u, err := url.Parse(redirectURI); err == nil {
 		data["RedirectHost"] = strings.ToLower(u.Hostname())
 		data["Loopback"] = isLoopbackHost(u.Hostname())
+		if isAppScheme(strings.ToLower(u.Scheme)) {
+			data["RedirectHost"] = displayHost(redirectURI) + " on this device"
+		}
 	}
 	return data
 }

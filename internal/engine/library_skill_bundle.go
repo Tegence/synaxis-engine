@@ -103,6 +103,10 @@ type LibrarySkillBundle struct {
 	Files          []LibrarySkillFile
 	ManifestDigest string
 	Blobs          map[string][]byte
+	// SkillName, when set, updates the skill record's display name in the same
+	// save or transaction as the version. Slug, versions, bindings, and
+	// authority are untouched; leased MCP writes never set it.
+	SkillName *string
 	// SkillDescription, when set, updates the skill record's description in
 	// the same save or transaction as the version, so a SKILL.md whose front
 	// matter describes the skill afresh can never disagree with the record.
@@ -181,10 +185,8 @@ func normalizeLibrarySkillPath(raw string) (string, error) {
 	if len(raw) > libraryMaxSkillPathBytes {
 		return "", fmt.Errorf("%w: path exceeds %d bytes", ErrLibrarySkillBundleInvalid, libraryMaxSkillPathBytes)
 	}
-	for _, character := range raw {
-		if character < 0x20 || character == 0x7f {
-			return "", fmt.Errorf("%w: path contains a control character", ErrLibrarySkillBundleInvalid)
-		}
+	if hasUnsafeLibrarySingleLine(raw) {
+		return "", fmt.Errorf("%w: path contains a control or hidden formatting character", ErrLibrarySkillBundleInvalid)
 	}
 	if strings.ContainsAny(raw, `\:`) {
 		return "", fmt.Errorf("%w: path %q must use forward slashes and no drive letter", ErrLibrarySkillBundleInvalid, raw)
@@ -940,11 +942,27 @@ type LibrarySkillBundleStore interface {
 	UpdateLibrarySkillDescription(ctx context.Context, skillID, description string) (LibrarySkill, error)
 }
 
+// validateLibrarySkillNameUpdate applies the record's own name rule to an
+// in-place edit.
+func validateLibrarySkillNameUpdate(name string) error {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || len(trimmed) > libraryMaxNameBytes || !utf8.ValidString(trimmed) {
+		return fmt.Errorf("skill name is required and must be valid UTF-8 of at most %d bytes", libraryMaxNameBytes)
+	}
+	if hasUnsafeLibrarySingleLine(trimmed) {
+		return errors.New("skill name must not contain control or hidden formatting characters")
+	}
+	return nil
+}
+
 // validateLibrarySkillDescriptionUpdate applies the record's own description
 // rule to an in-place edit.
 func validateLibrarySkillDescriptionUpdate(description string) error {
 	if len(description) > libraryMaxDescriptionBytes || !utf8.ValidString(description) {
 		return fmt.Errorf("skill description must be valid UTF-8 of at most %d bytes", libraryMaxDescriptionBytes)
+	}
+	if hasUnsafeLibraryMultiline(description) {
+		return errors.New("skill description must not contain control or hidden formatting characters")
 	}
 	return nil
 }

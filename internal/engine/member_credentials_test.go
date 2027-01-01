@@ -54,7 +54,7 @@ func TestPgStoreMemberCredentials(t *testing.T) {
 
 	// Tokens are encrypted at rest. The account row is gone by now, so
 	// write one more credential to look at.
-	if err := store.Create(ctx, Account{Name: name, URL: "https://github.example/mcp", AuthMode: "token", BearerToken: "owner"}); err != nil {
+	if err := store.Create(ctx, Account{Name: name, URL: "https://github.example/mcp", AuthMode: "token", BearerToken: "owner", MemberCredentials: true}); err != nil {
 		t.Fatal(err)
 	}
 	defer func() {
@@ -200,7 +200,7 @@ func TestMemberCredentialRefreshUsesTheMembersToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Create(ctx, Account{Name: "team_notion", ConnectionNamespaceID: shared.ID, ConnectionScope: ConnectionScopeShared, URL: "https://notion.example/mcp", AuthMode: "oauth", ClientID: "cid", AccessToken: "owner-access", RefreshToken: "owner-refresh", TokenEndpoint: "https://notion.example/token"}); err != nil {
+	if err := store.Create(ctx, Account{Name: "team_notion", ConnectionNamespaceID: shared.ID, ConnectionScope: ConnectionScopeShared, URL: "https://notion.example/mcp", AuthMode: "oauth", ClientID: "cid", AccessToken: "owner-access", RefreshToken: "owner-refresh", TokenEndpoint: "https://notion.example/token", MemberCredentials: true}); err != nil {
 		t.Fatal(err)
 	}
 	account, _ := store.Account("team_notion")
@@ -366,7 +366,7 @@ func TestMemberCredentialConsoleExactClientScopes(t *testing.T) {
 func TestFinishConnectStoresTheMembersOwnTokens(t *testing.T) {
 	ctx := context.Background()
 	store, gateway := newMCPClientGateway(t)
-	if err := store.Create(ctx, Account{Name: "team_notion", URL: "https://notion.example/mcp", AuthMode: "oauth", ClientID: "cid", AccessToken: "owner-access", RefreshToken: "owner-refresh"}); err != nil {
+	if err := store.Create(ctx, Account{Name: "team_notion", URL: "https://notion.example/mcp", AuthMode: "oauth", ClientID: "cid", AccessToken: "owner-access", RefreshToken: "owner-refresh", MemberCredentials: true}); err != nil {
 		t.Fatal(err)
 	}
 	account, _ := store.Account("team_notion")

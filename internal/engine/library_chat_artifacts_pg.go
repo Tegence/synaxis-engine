@@ -117,11 +117,11 @@ func (s *PgStore) SaveLibraryChatReply(ctx context.Context, request LibraryChatS
 	if err == nil {
 		artifact, err := s.scanLibraryArtifact(tx.QueryRow(ctx, `SELECT `+libraryArtifactColumns+` FROM narthex_library_artifacts WHERE id=$1`, artifactID))
 		if err != nil {
-			return LibraryChatSaveResult{}, err
+			return LibraryChatSaveResult{}, libraryChatSourceError(err)
 		}
 		version, err := s.scanLibraryArtifactVersion(tx.QueryRow(ctx, `SELECT `+libraryArtifactVersionColumns+` FROM narthex_library_artifact_versions WHERE artifact_id=$1 AND id=$2`, artifactID, versionID))
 		if err != nil {
-			return LibraryChatSaveResult{}, err
+			return LibraryChatSaveResult{}, libraryChatSourceError(err)
 		}
 		if artifact.ContentKind == LibraryContentChatReply || artifact.AgentSurfaceID != client.ID || artifact.CreatedBy != client.Subject {
 			return LibraryChatSaveResult{}, ErrLibraryArtifactNotFound
@@ -195,6 +195,9 @@ func (s *PgStore) LibraryChatArtifactCards(ctx context.Context, artifactID, vers
 	defer tx.Rollback(ctx)
 	source, _, client, err := s.libraryChatSourceTx(ctx, tx, LibraryChatReplyReference{ArtifactID: artifactID, ArtifactVersionID: versionID, AgentSurfaceID: source.AgentSurfaceID, Subject: source.CreatedBy}, true, false)
 	if err != nil {
+		if errors.Is(err, ErrLibraryArtifactNotFound) {
+			return cards, nil, nil
+		}
 		return cards, nil, err
 	}
 	for _, ref := range source.LinkedArtifacts {

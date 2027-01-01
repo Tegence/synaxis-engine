@@ -755,6 +755,9 @@ func TestHostedLibraryPublicationCandidateRequiresPlatformService(t *testing.T) 
 	if serviceRecorder.Code != http.StatusOK {
 		t.Fatalf("hosted service candidate = %d body=%s", serviceRecorder.Code, serviceRecorder.Body)
 	}
+	if cc := serviceRecorder.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("candidate Cache-Control = %q, want no-store", cc)
+	}
 	var candidate map[string]any
 	if err := json.Unmarshal(serviceRecorder.Body.Bytes(), &candidate); err != nil {
 		t.Fatal(err)
@@ -774,10 +777,18 @@ func TestHostedLibraryPublicationCandidateRequiresPlatformService(t *testing.T) 
 	if adminClaim.Code != http.StatusForbidden {
 		t.Fatalf("hosted browser admin claim = %d body=%s", adminClaim.Code, adminClaim.Body)
 	}
+	emptyClaim := httptest.NewRecorder()
+	mux.ServeHTTP(emptyClaim, requestFor(http.MethodPost, claimPath, `{"artifactVersionId":" ","digest":""}`, platformServiceActorID, "service"))
+	if emptyClaim.Code != http.StatusBadRequest || emptyClaim.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("empty service publication claim = %d cache=%q body=%s", emptyClaim.Code, emptyClaim.Header().Get("Cache-Control"), emptyClaim.Body)
+	}
 	serviceClaim := httptest.NewRecorder()
 	mux.ServeHTTP(serviceClaim, requestFor(http.MethodPost, claimPath, claimBody, platformServiceActorID, "service"))
 	if serviceClaim.Code != http.StatusOK || !strings.Contains(serviceClaim.Body.String(), versionID) {
 		t.Fatalf("hosted service publication claim = %d body=%s", serviceClaim.Code, serviceClaim.Body)
+	}
+	if cc := serviceClaim.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("claim Cache-Control = %q, want no-store", cc)
 	}
 	staleClaim := httptest.NewRecorder()
 	mux.ServeHTTP(staleClaim, requestFor(http.MethodPost, claimPath, `{"artifactVersionId":"libartv_stale","digest":"`+digest+`"}`, platformServiceActorID, "service"))

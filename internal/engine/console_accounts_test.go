@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -81,6 +82,11 @@ func TestCreateAccountPersistsStaticOAuthConfigurationBeforeAuthorization(t *tes
 		}
 	}
 
+	app, _ := got["oauthApp"].(map[string]any)
+	if len(app) != 3 || app["clientId"] != "gmail-client-id" || app["scope"] != scope || app["clientSecretSet"] != true {
+		t.Fatalf("create DTO oauthApp = %v, want the client ID, scope and only that a secret is set", got["oauthApp"])
+	}
+
 	account, found := gateway.store.Account("operations_gmail")
 	if !found {
 		t.Fatal("created static OAuth account was not persisted")
@@ -96,6 +102,26 @@ func TestCreateAccountPersistsStaticOAuthConfigurationBeforeAuthorization(t *tes
 	}
 	if retry.AuthorizationExtras["access_type"] != "offline" || retry.AuthorizationExtras["prompt"] != "consent" {
 		t.Fatalf("Gmail retry did not derive durable authorization extras: %+v", retry.AuthorizationExtras)
+	}
+}
+
+// Web offers "Update app credentials" only where oauthApp is present.
+func TestOAuthAppDTOReportsOnlyPreRegisteredApps(t *testing.T) {
+	for name, tc := range map[string]struct {
+		account Account
+		want    *oauthAppDTO
+	}{
+		"dynamic registration": {Account{AuthMode: "oauth", ClientID: "dcr", ClientSecret: "s"}, nil},
+		"not connected yet":    {Account{AuthMode: "oauth"}, nil},
+		"token":                {Account{AuthMode: "token", ClientID: "id", Scope: "read"}, nil},
+		"public client":        {Account{AuthMode: "oauth", ClientID: "id", Scope: "read"}, &oauthAppDTO{ClientID: "id", Scope: "read"}},
+		"confidential client":  {Account{AuthMode: "oauth", ClientID: "id", ClientSecret: "s", Scope: "read"}, &oauthAppDTO{ClientID: "id", Scope: "read", ClientSecretSet: true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := newOAuthAppDTO(tc.account); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("oauthApp = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -144,6 +170,103 @@ func TestCreateAccountRejectsInvalidStaticOAuthConfigurationBeforeMutation(t *te
 				t.Fatalf("invalid static OAuth request persisted account(s): %+v", accounts)
 			}
 		})
+	}
+}
+
+func TestCreateAccountReusesStaticOAuthClientAcrossGoogleWorkspace(t *testing.T) {
+	mux, token, gateway := newConnectorConsole(t, nil)
+	const secret = "google-secret-must-never-leak"
+
+	rec, _ := doJSON(t, mux, token, http.MethodPost, "/api/servers", `{
+		"name":"Gmail",
+		"toolPrefix":"praxis_gmail",
+		"url":"https://gmailmcp.googleapis.com/mcp/v1",
+		"oauthClientId":"google-client-id",
+		"oauthClientSecret":"`+secret+`",
+		"oauthScope":"https://www.googleapis.com/auth/gmail.readonly"
+	}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST source Gmail account = %d, body %s; want 201", rec.Code, rec.Body)
+	}
+
+	const driveScope = "https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file"
+	rec2, got2 := doJSON(t, mux, token, http.MethodPost, "/api/servers", `{
+		"name":"Google Drive",
+		"toolPrefix":"praxis_drive",
+		"url":"https://drivemcp.googleapis.com/mcp/v1",
+		"oauthClientSourceAccountId":"praxis_gmail",
+		"oauthScope":"`+driveScope+`"
+	}`)
+	if rec2.Code != http.StatusCreated {
+		t.Fatalf("POST reused Drive account = %d, body %s; want 201", rec2.Code, rec2.Body)
+	}
+	if strings.Contains(rec2.Body.String(), secret) {
+		t.Fatalf("reused account response leaked OAuth client secret: %s", rec2.Body.String())
+	}
+	oauthApp, _ := got2["oauthApp"].(map[string]any)
+	if oauthApp["clientId"] != "google-client-id" || oauthApp["scope"] != driveScope || oauthApp["clientSecretSet"] != true {
+		t.Fatalf("reused account oauthApp = %v, want copied clientId/scope and clientSecretSet=true", oauthApp)
+	}
+
+	drive, found := gateway.store.Account("praxis_drive")
+	if !found {
+		t.Fatal("reused Drive account was not persisted")
+	}
+	if drive.ClientID != "google-client-id" || drive.ClientSecret != secret || drive.Scope != driveScope {
+		t.Fatalf("Drive account did not inherit static OAuth credentials: %+v", drive)
+	}
+
+	// Reject mixing explicit credentials with source reuse.
+	badMix, _ := doJSON(t, mux, token, http.MethodPost, "/api/servers", `{
+		"name":"Docs",
+		"toolPrefix":"praxis_docs",
+		"url":"https://docsmcp.googleapis.com/mcp/v1",
+		"oauthClientSourceAccountId":"praxis_gmail",
+		"oauthClientId":"other-id",
+		"oauthScope":"https://www.googleapis.com/auth/documents"
+	}`)
+	if badMix.Code != http.StatusBadRequest {
+		t.Fatalf("mixing source and explicit clientId = %d, want 400", badMix.Code)
+	}
+
+	// Reject unknown source connection with 404.
+	missingSrc, _ := doJSON(t, mux, token, http.MethodPost, "/api/servers", `{
+		"name":"Sheets",
+		"toolPrefix":"praxis_sheets",
+		"url":"https://sheetsmcp.googleapis.com/mcp/v1",
+		"oauthClientSourceAccountId":"does_not_exist",
+		"oauthScope":"https://www.googleapis.com/auth/spreadsheets"
+	}`)
+	if missingSrc.Code != http.StatusNotFound {
+		t.Fatalf("unknown source connection = %d, want 404", missingSrc.Code)
+	}
+
+	// Reject cross-provider reuse.
+	crossProvider, _ := doJSON(t, mux, token, http.MethodPost, "/api/servers", `{
+		"name":"Slack",
+		"toolPrefix":"praxis_slack",
+		"url":"https://mcp.slack.com/mcp",
+		"oauthClientSourceAccountId":"praxis_gmail",
+		"oauthScope":"channels:read"
+	}`)
+	if crossProvider.Code != http.StatusBadRequest {
+		t.Fatalf("cross-provider reuse = %d, want 400", crossProvider.Code)
+	}
+
+	// Reject reusing a non-static OAuth connection.
+	recDCR, _ := doJSON(t, mux, token, http.MethodPost, "/api/servers", `{"name":"Notion","toolPrefix":"praxis_notion","url":"https://mcp.notion.com/mcp"}`)
+	if recDCR.Code != http.StatusCreated {
+		t.Fatalf("POST DCR account = %d, want 201", recDCR.Code)
+	}
+	noStatic, _ := doJSON(t, mux, token, http.MethodPost, "/api/servers", `{
+		"name":"Notion 2",
+		"toolPrefix":"praxis_notion_2",
+		"url":"https://mcp.notion.com/mcp",
+		"oauthClientSourceAccountId":"praxis_notion",
+		"oauthScope":"read"
+	}`)
+	if noStatic.Code != http.StatusBadRequest {
+		t.Fatalf("reusing connection without static OAuth app = %d, want 400", noStatic.Code)
 	}
 }
 
@@ -407,7 +530,9 @@ func TestNamespaceOnlyMoveSkipsUpstreamAndFailedPolicyPatchCanBeRetried(t *testi
 	}
 
 	// Label/read-only persistence succeeds but live replacement fails. The API
-	// must surface that failure without deleting the previous cache.
+	// must surface that failure while immediately re-projecting the stricter
+	// read-only policy over the cached tools rather than wiping the cache or
+	// leaving mutating tools exposed while upstream is offline.
 	rec, _ = doJSON(t, mux, token, http.MethodPatch, "/api/servers/notion",
 		`{"displayName":"Notion · Tegence","readOnly":true}`)
 	if rec.Code != http.StatusBadGateway {
@@ -416,8 +541,8 @@ func TestNamespaceOnlyMoveSkipsUpstreamAndFailedPolicyPatchCanBeRetried(t *testi
 	if listCalls != 1 {
 		t.Fatalf("label/read-only PATCH list calls = %d, want 1", listCalls)
 	}
-	if names := connectorNames(t, gateway, "client"); !eq(names, []string{"notion__save_page", "notion__search"}) {
-		t.Fatalf("failed replacement destroyed endpoint cache: %v", names)
+	if names := connectorNames(t, gateway, "client"); !eq(names, []string{"notion__search"}) {
+		t.Fatalf("failed replacement did not reproject read-only endpoint cache: %v", names)
 	}
 
 	// Retry with the same already-persisted values must still reaggregate.

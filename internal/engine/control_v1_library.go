@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // The subject-scoped Library group of /control/v1 (docs/CONTROL_V1.md,
@@ -555,7 +557,7 @@ func (c *ConsoleAPI) handleControlLibraryArtifactGrants(w http.ResponseWriter, r
 		return
 	}
 	artifact, found := library.LibraryArtifact(r.Context(), strings.TrimSpace(r.PathValue("id")))
-	if !found {
+	if !found || artifact.ContentKind == LibraryContentChatReply {
 		controlWire.writeFailure(w, newConsoleFailure(http.StatusNotFound, controlCodeNotFound, controlLibraryNotFoundTitle))
 		return
 	}
@@ -624,7 +626,7 @@ func (c *ConsoleAPI) handleControlLibraryArtifactGrants(w http.ResponseWriter, r
 	}
 	grant, err := library.CreateLibraryArtifactGrant(r.Context(), LibraryArtifactGrant{
 		ArtifactID: artifact.ID, ArtifactVersionID: version.ID, ArtifactVersionDigest: version.Digest,
-		AgentSurfaceID: recipient.ID, CreatedBy: createdBy,
+		AgentSurfaceID: recipient.ID, CreatedBy: createdBy, RequireHead: !request.AllowNonHead,
 	})
 	if err != nil {
 		if errors.Is(err, ErrLibraryArtifactGrantExists) {
@@ -640,6 +642,18 @@ func (c *ConsoleAPI) handleControlLibraryArtifactGrants(w http.ResponseWriter, r
 		return
 	}
 	writeJSON(w, http.StatusCreated, newControlLibraryGrantDTO(grant))
+}
+
+func validControlLibraryGrantReason(reason string) bool {
+	if len(reason) > controlLibraryGrantReasonMaxSize || !utf8.ValidString(reason) {
+		return false
+	}
+	for _, r := range reason {
+		if r == '\u2028' || r == '\u2029' || unicode.Is(unicode.Cf, r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }
 
 // handleControlLibraryArtifactGrantRevoke serves
@@ -665,8 +679,8 @@ func (c *ConsoleAPI) handleControlLibraryArtifactGrantRevoke(w http.ResponseWrit
 		controlWire.writeFailure(w, failure)
 		return
 	}
-	if len(request.Reason) > controlLibraryGrantReasonMaxSize {
-		controlWire.writeFailure(w, newConsoleFailure(http.StatusBadRequest, controlCodeValidationFailed, "reason is too long"))
+	if !validControlLibraryGrantReason(request.Reason) {
+		controlWire.writeFailure(w, newConsoleFailure(http.StatusBadRequest, controlCodeValidationFailed, "reason contains unsupported characters or is too long"))
 		return
 	}
 	grant, err := library.RevokeLibraryArtifactGrant(r.Context(), strings.TrimSpace(r.PathValue("id")), strings.TrimSpace(r.PathValue("grant")), libraryActorRef(actor), time.Now().UTC())

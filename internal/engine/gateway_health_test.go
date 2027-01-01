@@ -140,7 +140,7 @@ func TestHealthRecoversAfterCredentialChangeWhileOldProbeIsStranded(t *testing.T
 		t.Fatalf("same credential started %d probes, want one", got)
 	}
 
-	if _, err := g.store.SetBearerToken(context.Background(), before.Name, before.IncarnationID, "repaired-token", before.Revision); err != nil {
+	if _, err := g.store.SetBearerToken(context.Background(), before.Name, before.IncarnationID, "repaired-token", "usr_test", before.Revision); err != nil {
 		t.Fatalf("replace bearer token: %v", err)
 	}
 	recovered := healthRowsByAccount(g.Health(context.Background()))["notion"]

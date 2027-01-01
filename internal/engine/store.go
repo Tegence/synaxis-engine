@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Account is one connected backend (one provider account). Replaces MetaMCP's
@@ -62,6 +63,12 @@ type Account struct {
 	Scope string `json:"scope,omitempty"`
 
 	BearerToken string `json:"bearer_token,omitempty"` // token-auth (e.g. a GitHub PAT)
+
+	// CredentialSubject is who gave the account the credential it holds now:
+	// the person who signed in to the provider or pasted the token. It is
+	// written with the credential, survives that person leaving, and is empty
+	// for a credential from before this was recorded. It grants nothing.
+	CredentialSubject string `json:"credential_subject,omitempty"`
 
 	// DisabledTools are bare (un-prefixed) tool names the user has switched off
 	// for this account — they are not registered into the aggregator, so Claude
@@ -115,6 +122,15 @@ type MemberCredentialStore interface {
 	// credential.IncarnationID.
 	PutMemberCredential(ctx context.Context, credential MemberCredential) error
 	DeleteMemberCredential(ctx context.Context, account, subject string) error
+}
+
+// MemberCredentialCleaner removes sets of member credentials when a connection
+// leaves member-credential mode or a member is disabled/offboarded. It is a
+// separate optional facet so minimal MemberCredentialStore test doubles keep
+// compiling. Both built-in stores implement it.
+type MemberCredentialCleaner interface {
+	DeleteAccountMemberCredentials(ctx context.Context, account string) (int, error)
+	DeleteSubjectMemberCredentials(ctx context.Context, subject string) (int, error)
 }
 
 // ConnectionScope describes how an account may be exposed. It is an account
@@ -268,6 +284,9 @@ const (
 	GovernancePresetReadOnly  GovernancePreset = "read_only"
 	GovernancePresetSafeWrite GovernancePreset = "safe_write"
 	GovernancePresetHighRisk  GovernancePreset = "high_risk"
+	// GovernancePresetStandard is "no rule", chosen for one tool of a
+	// connection that asks before destructive tools (destructive_default.go).
+	GovernancePresetStandard GovernancePreset = "standard"
 )
 
 func normalizedGovernancePreset(preset GovernancePreset) (GovernancePreset, error) {
@@ -280,6 +299,8 @@ func normalizedGovernancePreset(preset GovernancePreset) (GovernancePreset, erro
 		return GovernancePresetSafeWrite, nil
 	case GovernancePresetHighRisk:
 		return GovernancePresetHighRisk, nil
+	case GovernancePresetStandard:
+		return GovernancePresetStandard, nil
 	default:
 		return "", fmt.Errorf("invalid governance preset %q", preset)
 	}
@@ -304,13 +325,18 @@ type VirtualConnector struct {
 	Tools map[string][]string `json:"tools"`
 
 	// Epoch is this connector's token generation: a random string minted once
-	// at create (Gateway.UpsertConnector) and preserved across updates. The
-	// OAuth AS bakes it into the HMAC of every access token issued for
-	// /mcp/{slug}, so deleting the connector — and recreating the slug, which
-	// mints a FRESH epoch — invalidates all previously issued tokens without
-	// the AS having to persist any token state. Legacy records load as ""
-	// (a valid, stable epoch for that connector's lifetime).
+	// at create (Gateway.CreateConnector / UpsertConnector), preserved across
+	// config updates, and replaced on token rotation. The OAuth AS bakes it
+	// into the HMAC of every access token issued for /mcp/{slug}, so rotating
+	// tokens or deleting the connector invalidates all previously issued
+	// tokens without the AS having to persist any access-token state. Legacy
+	// records load as "" (a valid, stable epoch until rotated).
 	Epoch string `json:"epoch,omitempty"`
+
+	// Revision is the monotonic compare-and-swap counter bumped on every
+	// durable mutation (and on account deletion/privacy-move pruning). Legacy
+	// records without a persisted revision normalize to 1.
+	Revision int64 `json:"revision,omitempty"`
 
 	// Approval maps account name -> BARE tool names that require human
 	// approval before a call on this connector dispatches. Semantically a
@@ -347,13 +373,26 @@ type VirtualConnector struct {
 	DisableInjectionScan bool `json:"disableInjectionScan,omitempty"`
 }
 
+// ConnectorPrecondition is the compare-and-swap identity for mutating or
+// rotating an existing virtual connector. Revision alone is insufficient
+// because a deleted slug may be recreated at revision 1; Generation
+// distinguishes otherwise-identical incarnations.
+type ConnectorPrecondition struct {
+	Generation string `json:"generation"`
+	Revision   int64  `json:"revision"`
+}
+
 // ConnectorStore persists virtual connectors. Both FileStore and PgStore
 // satisfy it alongside AccountStore.
 type ConnectorStore interface {
 	Connectors(ctx context.Context) ([]VirtualConnector, error)
 	VirtualConnector(ctx context.Context, slug string) (VirtualConnector, bool)
 	UpsertConnector(ctx context.Context, c VirtualConnector) error
+	CreateConnector(ctx context.Context, c VirtualConnector) (VirtualConnector, error)
+	UpdateConnector(ctx context.Context, c VirtualConnector, precondition *ConnectorPrecondition) (VirtualConnector, error)
+	RotateConnectorTokens(ctx context.Context, slug string, precondition ConnectorPrecondition, nextGeneration string) (VirtualConnector, string, error)
 	DeleteConnector(ctx context.Context, slug, expectedGeneration string) error
+	DeleteConnectorChecked(ctx context.Context, slug string, precondition ConnectorPrecondition) (string, error)
 }
 
 // EndpointBundle is a reusable, provider-agnostic collection of connected
@@ -399,6 +438,7 @@ type NamespaceStore interface {
 	UpdateNamespace(ctx context.Context, ns Namespace, precondition NamespacePrecondition) (Namespace, error)
 	AddNamespaceAccount(ctx context.Context, slug, account string, precondition NamespacePrecondition) (Namespace, error)
 	RemoveNamespaceAccount(ctx context.Context, slug, account string, precondition NamespacePrecondition) (Namespace, error)
+	RotateNamespaceTokens(ctx context.Context, slug string, precondition NamespacePrecondition, nextGeneration string) (Namespace, string, error)
 	DeleteNamespace(ctx context.Context, slug string, precondition NamespacePrecondition) error
 }
 
@@ -426,20 +466,91 @@ var (
 	ErrNamespaceRevision  = errors.New("namespace revision conflict")
 	ErrAccountNotFound    = errors.New("account not found")
 	ErrEndpointCollision  = errors.New("endpoint slug already exists")
+	ErrConnectorExists    = errors.New("connector already exists")
 	ErrConnectorNotFound  = errors.New("connector not found")
+	ErrConnectorRevision  = errors.New("connector revision conflict")
 	ErrEndpointGeneration = errors.New("endpoint generation conflict")
 
-	ErrConnectionNamespaceExists   = errors.New("connection namespace already exists")
-	ErrConnectionNamespaceNotFound = errors.New("connection namespace not found")
-	ErrConnectionNamespaceRevision = errors.New("connection namespace revision conflict")
-	ErrConnectionNamespaceInUse    = errors.New("connection namespace still owns accounts")
-	ErrInvalidConnectionScope      = errors.New("invalid connection scope")
-	ErrPersonalAccountExposure     = errors.New("personal account cannot be exposed through a shared endpoint")
+	ErrConnectionNamespaceExists         = errors.New("connection namespace already exists")
+	ErrConnectionNamespaceNotFound       = errors.New("connection namespace not found")
+	ErrConnectionNamespaceRevision       = errors.New("connection namespace revision conflict")
+	ErrConnectionNamespaceInUse          = errors.New("connection namespace still owns accounts")
+	ErrConnectionNamespaceInUseByClients = fmt.Errorf("%w: active MCP clients still reference this namespace", ErrConnectionNamespaceInUse)
+	ErrConnectionNamespaceInvalid        = errors.New("invalid connection namespace")
+	ErrInvalidConnectionScope            = errors.New("invalid connection scope")
+	ErrPersonalAccountExposure           = errors.New("personal account cannot be exposed through a shared endpoint")
 	// ErrAccountPolicyPrecondition is returned when an account changed between
 	// console authorization and a curation/presentation write. Handlers map it
 	// to a deliberately generic 409 so no newly-private namespace details leak.
 	ErrAccountPolicyPrecondition = errors.New("account policy precondition conflict")
 )
+
+const (
+	maxConnectionNamespaceLabelRunes = 80
+	maxAccountDisplayNameRunes       = 120
+	maxBearerTokenBytes              = 16384
+)
+
+func hasDisallowedSingleLineRunes(value string) bool {
+	for _, r := range value {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDisallowedMultiLineRunes(value string) bool {
+	for _, r := range value {
+		if r == 0 || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' ||
+			(unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t') {
+			return true
+		}
+	}
+	return false
+}
+
+func validateConnectionNamespaceLabel(raw string) (string, error) {
+	label := strings.TrimSpace(raw)
+	if label == "" {
+		return "", fmt.Errorf("%w: connection namespace label is required", ErrConnectionNamespaceInvalid)
+	}
+	if utf8.RuneCountInString(label) > maxConnectionNamespaceLabelRunes {
+		return "", fmt.Errorf("%w: connection namespace label must be at most %d characters", ErrConnectionNamespaceInvalid, maxConnectionNamespaceLabelRunes)
+	}
+	if hasDisallowedSingleLineRunes(label) {
+		return "", fmt.Errorf("%w: connection namespace label must be one line without control or hidden formatting characters", ErrConnectionNamespaceInvalid)
+	}
+	return label, nil
+}
+
+func validateAccountDisplayName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return "", errors.New("displayName cannot be empty")
+	}
+	if utf8.RuneCountInString(name) > maxAccountDisplayNameRunes {
+		return "", fmt.Errorf("displayName must be at most %d characters", maxAccountDisplayNameRunes)
+	}
+	if hasDisallowedSingleLineRunes(name) {
+		return "", errors.New("displayName must be one line without control or hidden formatting characters")
+	}
+	return name, nil
+}
+
+func validateBearerToken(raw string) (string, error) {
+	token := strings.TrimSpace(raw)
+	if token == "" {
+		return "", errors.New("token is required")
+	}
+	if len(token) > maxBearerTokenBytes {
+		return "", fmt.Errorf("token must be at most %d bytes", maxBearerTokenBytes)
+	}
+	if !utf8.ValidString(token) || hasDisallowedSingleLineRunes(token) {
+		return "", errors.New("token must be one line without control or hidden formatting characters")
+	}
+	return token, nil
+}
 
 func copyAccount(a Account) Account {
 	cp := a
@@ -629,12 +740,55 @@ func accountNamesInToolMap(m map[string][]string) []string {
 // Record/MaxResultBytes copy by value).
 func copyConnector(c VirtualConnector) VirtualConnector {
 	cp := c
+	if cp.Revision < 1 {
+		cp.Revision = 1
+	}
 	cp.Tools = copyToolMap(c.Tools)
 	cp.Approval = copyToolMap(c.Approval)
 	if c.Redact != nil {
 		cp.Redact = append([]string(nil), c.Redact...)
 	}
 	return cp
+}
+
+func connectorRevision(c VirtualConnector) int64 {
+	if c.Revision < 1 {
+		return 1
+	}
+	return c.Revision
+}
+
+func connectorPreconditionMatches(c VirtualConnector, p ConnectorPrecondition) bool {
+	if p.Revision < 1 {
+		return false
+	}
+	if c.Epoch != "" && p.Generation == "" {
+		return false
+	}
+	return c.Epoch == p.Generation && connectorRevision(c) == p.Revision
+}
+
+func sameToolMap(a, b map[string][]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for acct, left := range a {
+		right, ok := b[acct]
+		if !ok || !slices.Equal(left, right) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameVirtualConnector(a, b VirtualConnector) bool {
+	return a.Label == b.Label &&
+		a.Record == b.Record &&
+		a.MaxResultBytes == b.MaxResultBytes &&
+		a.DisableInjectionScan == b.DisableInjectionScan &&
+		sameToolMap(a.Tools, b.Tools) &&
+		sameToolMap(a.Approval, b.Approval) &&
+		slices.Equal(a.Redact, b.Redact)
 }
 
 func copyToolMap(m map[string][]string) map[string][]string {
@@ -662,7 +816,7 @@ type AccountStore interface {
 	// SetBearerToken changes only token-auth credential state under the account
 	// ownership revision. It must not overwrite a namespace move which won
 	// after the Console authorized the caller.
-	SetBearerToken(ctx context.Context, name, expectedIncarnationID, token string, expectedRevision int64) (Account, error)
+	SetBearerToken(ctx context.Context, name, expectedIncarnationID, token, subject string, expectedRevision int64) (Account, error)
 	Create(ctx context.Context, a Account) error
 	Upsert(ctx context.Context, a Account) error
 	// CompleteOAuth atomically applies only OAuth credential metadata to an
@@ -781,20 +935,41 @@ func oauthCompletionPreconditionForAccount(account Account) OAuthCompletionPreco
 	}
 }
 
+func (p OAuthCompletionPrecondition) validateAccount(current Account) error {
+	if p.IncarnationID == "" || current.IncarnationID != p.IncarnationID {
+		return ErrConnectAccountReplaced
+	}
+	if !equalAccountURL(current.URL, p.URL) {
+		return ErrConnectAccountURLChanged
+	}
+	if current.ConnectionNamespaceID != p.ConnectionNamespaceID ||
+		current.ConnectionScope != p.ConnectionScope ||
+		current.OwnerSubject != p.OwnerSubject {
+		return ErrConnectAccountMoved
+	}
+	return nil
+}
+
+func oauthClientBindingChanged(before, after Account) bool {
+	return before.ClientID != after.ClientID || isManagedMCPAccount(before) != isManagedMCPAccount(after)
+}
+
 // ---- FileStore: thread-safe JSON file (local dev / single instance) ----
 
 type FileStore struct {
-	knowledgeDocuments   map[string]KnowledgeDocument
-	approvalAllowances   []*ApprovalAllowance // allowances_store.go
-	path                 string
-	mu                   sync.Mutex
-	accounts             []*Account
-	connectors           []*VirtualConnector
-	namespaces           []*Namespace
-	connectionNamespaces []*ConnectionNamespace
-	mcpClients           []*MCPClient
-	connectionGrants     []*ConnectionGrant
-	subjectAccess        map[string]bool
+	knowledgeDocuments       map[string]KnowledgeDocument
+	approvalAllowances       []*ApprovalAllowance // allowances_store.go
+	mcpClientEgress          map[string]string    // egress_policy.go
+	mcpClientEgressRevisions map[string]int64     // egress_policy.go
+	path                     string
+	mu                       sync.Mutex
+	accounts                 []*Account
+	connectors               []*VirtualConnector
+	namespaces               []*Namespace
+	connectionNamespaces     []*ConnectionNamespace
+	mcpClients               []*MCPClient
+	connectionGrants         []*ConnectionGrant
+	subjectAccess            map[string]bool
 	// Skills domain state (SkillStore facet — see skills_file.go). Kept as
 	// plain slices/maps, same as every other FileStore facet above.
 	skillSources  []*SkillSource
@@ -867,6 +1042,7 @@ type FileStore struct {
 	oauthTokenGeneration                      string
 	healthAlerts                              map[string]string   // HealthAlertStore
 	memberCredentials                         []*MemberCredential // MemberCredentialStore
+	toolReviews                               []ToolReview        // ToolReviewStore
 	browserRuns                               []BrowserRun
 	browserSignIns                            []BrowserSignIn
 	websiteSignIns                            []BrowserSignIn
@@ -879,6 +1055,7 @@ type FileStore struct {
 	// replicas use PgStore's transactional implementation instead.
 	oauthAuthorizationCodes   map[string]fileOAuthAuthorizationCode
 	oauthRefreshGrants        map[string]fileOAuthRefreshGrant
+	oauthApps                 map[string]fileOAuthApp
 	oauthHostedConsentReplays map[string]fileOAuthHostedConsentReplay
 	pendingConnects           map[string]filePendingConnect
 	log                       ring          // in-memory audit ring
@@ -900,6 +1077,7 @@ type filePendingConnect struct {
 	ExpiresAt time.Time       `json:"expires_at"`
 }
 
+var _ ConnectorStore = (*FileStore)(nil)
 var _ NamespaceStore = (*FileStore)(nil)
 var _ ConnectionNamespaceStore = (*FileStore)(nil)
 var _ StaticOAuthConfigStore = (*FileStore)(nil)
@@ -915,6 +1093,8 @@ var _ PendingConnectStore = (*FileStore)(nil)
 type fileStoreData struct {
 	KnowledgeDocuments                        map[string]KnowledgeDocument                   `json:"knowledge_documents,omitempty"`
 	ApprovalAllowances                        []*ApprovalAllowance                           `json:"approval_allowances,omitempty"`
+	MCPClientEgressPolicies                   map[string]string                              `json:"mcp_client_egress_policies,omitempty"`
+	MCPClientEgressRevisions                  map[string]int64                               `json:"mcp_client_egress_revisions,omitempty"`
 	Accounts                                  []*Account                                     `json:"accounts"`
 	Connectors                                []*VirtualConnector                            `json:"connectors,omitempty"`
 	Namespaces                                []*Namespace                                   `json:"namespaces,omitempty"`
@@ -966,6 +1146,7 @@ type fileStoreData struct {
 	HealthAlerts              map[string]string                       `json:"health_alerts,omitempty"`
 	ProbeHistory              map[string]map[string]int               `json:"probe_history,omitempty"`
 	MemberCredentials         []*MemberCredential                     `json:"member_credentials,omitempty"`
+	ToolReviews               []ToolReview                            `json:"tool_reviews,omitempty"`
 	BrowserRuns               []BrowserRun                            `json:"browser_runs,omitempty"`
 	BrowserSignIns            []BrowserSignIn                         `json:"browser_sign_ins,omitempty"`
 	WebsiteSignIns            []BrowserSignIn                         `json:"website_sign_ins,omitempty"`
@@ -975,6 +1156,7 @@ type fileStoreData struct {
 	IntegrationAccounts       []*LinkedAccountRecord                  `json:"integration_accounts,omitempty"`
 	OAuthAuthorizationCodes   map[string]fileOAuthAuthorizationCode   `json:"oauth_authorization_codes,omitempty"`
 	OAuthRefreshGrants        map[string]fileOAuthRefreshGrant        `json:"oauth_refresh_grants,omitempty"`
+	OAuthApps                 map[string]fileOAuthApp                 `json:"oauth_apps,omitempty"`
 	OAuthHostedConsentReplays map[string]fileOAuthHostedConsentReplay `json:"oauth_hosted_consent_replays,omitempty"`
 	PendingConnects           map[string]filePendingConnect           `json:"pending_connects,omitempty"`
 
@@ -983,6 +1165,9 @@ type fileStoreData struct {
 
 func (s *FileStore) LogCall(rec CallRecord) {
 	s.log.LogCall(rec)
+}
+func (s *FileStore) RecordCall(ctx context.Context, rec CallRecord) (CallRecord, error) {
+	return s.log.RecordCall(ctx, rec)
 }
 func (s *FileStore) RecentCalls(ctx context.Context, limit int) ([]CallRecord, error) {
 	return s.log.RecentCalls(ctx, limit)
@@ -995,6 +1180,9 @@ func (s *FileStore) CallDetail(ctx context.Context, id int64) (CallRecord, bool,
 }
 func (s *FileStore) SetCallTriage(ctx context.Context, id int64, triage string) error {
 	return s.log.SetCallTriage(ctx, id, triage)
+}
+func (s *FileStore) SetCallTriageIfUntriaged(ctx context.Context, id int64, triage string) error {
+	return s.log.SetCallTriageIfUntriaged(ctx, id, triage)
 }
 
 // PurgeCalls is a no-op for the in-memory ring — it self-bounds at its cap.
@@ -1044,6 +1232,7 @@ func LoadFileStore(path string) (*FileStore, error) {
 	s.healthAlerts = d.HealthAlerts
 	s.probeHistory = d.ProbeHistory
 	s.memberCredentials = d.MemberCredentials
+	s.toolReviews = d.ToolReviews
 	s.linkedAccounts = d.LinkedAccounts
 	s.websiteAccounts = d.WebsiteAccounts
 	s.integrationAccounts = d.IntegrationAccounts
@@ -1067,6 +1256,8 @@ func LoadFileStore(path string) (*FileStore, error) {
 	s.libraryChatSaves = d.LibraryChatSaves
 	s.knowledgeDocuments = d.KnowledgeDocuments
 	s.approvalAllowances = d.ApprovalAllowances
+	s.mcpClientEgress = d.MCPClientEgressPolicies
+	s.mcpClientEgressRevisions = d.MCPClientEgressRevisions
 	s.libraryArtifacts, s.libraryArtifactVersions, s.libraryArtifactMediaBlobs, s.libraryArtifactGrants, s.libraryRuns = d.LibraryArtifacts, d.LibraryArtifactVersions, d.LibraryArtifactMediaBlobs, d.LibraryArtifactGrants, d.LibraryRuns
 	s.libraryMemories, s.libraryMemoryVersions, s.libraryMemoryGrants = d.LibraryMemories, d.LibraryMemoryVersions, d.LibraryMemoryGrants
 	s.libraryRuntimeAttestations = d.LibraryRuntimeAttestations
@@ -1093,6 +1284,7 @@ func LoadFileStore(path string) (*FileStore, error) {
 	}
 	s.oauthAuthorizationCodes = d.OAuthAuthorizationCodes
 	s.oauthRefreshGrants = d.OAuthRefreshGrants
+	s.oauthApps = d.OAuthApps
 	s.oauthHostedConsentReplays = d.OAuthHostedConsentReplays
 	s.pendingConnects = d.PendingConnects
 	connectionChanged, err := s.backfillConnectionNamespacesLocked()
@@ -1174,7 +1366,7 @@ func (s *FileStore) UpdateTokens(_ context.Context, name, expectedIncarnationID,
 	return ErrAccountIncarnation
 }
 
-func (s *FileStore) SetBearerToken(_ context.Context, name, expectedIncarnationID, token string, expectedRevision int64) (Account, error) {
+func (s *FileStore) SetBearerToken(_ context.Context, name, expectedIncarnationID, token, subject string, expectedRevision int64) (Account, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, account := range s.accounts {
@@ -1188,11 +1380,26 @@ func (s *FileStore) SetBearerToken(_ context.Context, name, expectedIncarnationI
 			return Account{}, ErrConnectionNamespaceRevision
 		}
 		before := copyAccount(*account)
+		oldMemberCredentials := s.memberCredentials
+		clearingOAuth := !account.CallerDelegated && account.AuthMode != "token"
 		account.AuthMode = "token"
-		account.BearerToken = token
+		account.BearerToken, account.CredentialSubject = token, subject
+		if clearingOAuth {
+			account.AccessToken = ""
+			account.RefreshToken = ""
+			account.ClientID = ""
+			account.ClientSecret = ""
+			account.TokenEndpoint = ""
+			account.Resource = ""
+			account.Scope = ""
+			s.memberCredentials = slices.DeleteFunc(slices.Clone(s.memberCredentials), func(c *MemberCredential) bool {
+				return c.Account == name
+			})
+		}
 		account.Revision++
 		if err := s.saveLocked(); err != nil {
 			*account = before
+			s.memberCredentials = oldMemberCredentials
 			return Account{}, err
 		}
 		return copyAccount(*account), nil
@@ -1204,6 +1411,8 @@ func (s *FileStore) saveLocked() error {
 	b, err := json.MarshalIndent(fileStoreData{
 		KnowledgeDocuments:                        s.knowledgeDocuments,
 		ApprovalAllowances:                        s.approvalAllowances,
+		MCPClientEgressPolicies:                   s.mcpClientEgress,
+		MCPClientEgressRevisions:                  s.mcpClientEgressRevisions,
 		Accounts:                                  s.accounts,
 		Connectors:                                s.connectors,
 		Namespaces:                                s.namespaces,
@@ -1251,6 +1460,7 @@ func (s *FileStore) saveLocked() error {
 		HealthAlerts:                              s.healthAlerts,
 		ProbeHistory:                              s.probeHistory,
 		MemberCredentials:                         s.memberCredentials,
+		ToolReviews:                               s.toolReviews,
 		LinkedAccounts:                            s.linkedAccounts,
 		WebsiteAccounts:                           s.websiteAccounts,
 		IntegrationAccounts:                       s.integrationAccounts,
@@ -1260,6 +1470,7 @@ func (s *FileStore) saveLocked() error {
 		WebsiteSignIns:                            s.websiteSignIns,
 		OAuthAuthorizationCodes:                   s.oauthAuthorizationCodes,
 		OAuthRefreshGrants:                        s.oauthRefreshGrants,
+		OAuthApps:                                 s.oauthApps,
 		OAuthHostedConsentReplays:                 s.oauthHostedConsentReplays,
 		PendingConnects:                           s.pendingConnects,
 
@@ -1352,6 +1563,35 @@ func (s *FileStore) TakePendingConnect(ctx context.Context, stateHash string) ([
 		return nil, false, nil
 	}
 	return append([]byte(nil), entry.Payload...), true, nil
+}
+
+// DeletePendingConnectsWhere removes pending upstream OAuth connects whose
+// payload matches the predicate.
+func (s *FileStore) DeletePendingConnectsWhere(ctx context.Context, match func(payload []byte) bool) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if match == nil {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	previous := maps.Clone(s.pendingConnects)
+	deleted := 0
+	for k, entry := range s.pendingConnects {
+		if match(entry.Payload) {
+			delete(s.pendingConnects, k)
+			deleted++
+		}
+	}
+	if deleted == 0 {
+		return 0, nil
+	}
+	if err := s.saveLocked(); err != nil {
+		s.pendingConnects = previous
+		return 0, fmt.Errorf("persist pending connect cleanup: %w", err)
+	}
+	return deleted, nil
 }
 
 func (s *FileStore) HealthAlerts(context.Context) (map[string]string, error) {
@@ -1580,18 +1820,11 @@ func (s *FileStore) CompleteOAuth(_ context.Context, precondition OAuthCompletio
 		if current.Name != completion.Name {
 			continue
 		}
-		if precondition.IncarnationID == "" || current.IncarnationID != precondition.IncarnationID {
-			return Account{}, ErrConnectAccountReplaced
-		}
-		if !equalAccountURL(current.URL, precondition.URL) {
-			return Account{}, ErrConnectAccountURLChanged
-		}
-		if current.ConnectionNamespaceID != precondition.ConnectionNamespaceID ||
-			current.ConnectionScope != precondition.ConnectionScope ||
-			current.OwnerSubject != precondition.OwnerSubject {
-			return Account{}, ErrConnectAccountMoved
+		if err := precondition.validateAccount(*current); err != nil {
+			return Account{}, err
 		}
 		before := copyAccount(*current)
+		oldMemberCredentials := s.memberCredentials
 		sameClient := current.ClientID == completion.ClientID
 		current.AuthMode = "oauth"
 		current.ClientID, current.ClientSecret = completion.ClientID, completion.ClientSecret
@@ -1600,9 +1833,15 @@ func (s *FileStore) CompleteOAuth(_ context.Context, precondition OAuthCompletio
 			current.RefreshToken = completion.RefreshToken
 		}
 		current.TokenEndpoint, current.Resource, current.Scope = completion.TokenEndpoint, completion.Resource, completion.Scope
-		current.BearerToken = ""
+		current.BearerToken, current.CredentialSubject = "", completion.CredentialSubject
+		if before.ClientID != "" && oauthClientBindingChanged(before, *current) {
+			s.memberCredentials = slices.DeleteFunc(slices.Clone(s.memberCredentials), func(c *MemberCredential) bool {
+				return c.Account == completion.Name
+			})
+		}
 		if err := s.saveLocked(); err != nil {
 			*current = before
+			s.memberCredentials = oldMemberCredentials
 			return Account{}, err
 		}
 		return copyAccount(*current), nil
@@ -1620,23 +1859,22 @@ func (s *FileStore) SaveStaticOAuthConfig(_ context.Context, name string, precon
 		if current.Name != name {
 			continue
 		}
-		if precondition.IncarnationID == "" || current.IncarnationID != precondition.IncarnationID {
-			return Account{}, ErrConnectAccountReplaced
-		}
-		if !equalAccountURL(current.URL, precondition.URL) {
-			return Account{}, ErrConnectAccountURLChanged
-		}
-		if current.ConnectionNamespaceID != precondition.ConnectionNamespaceID ||
-			current.ConnectionScope != precondition.ConnectionScope ||
-			current.OwnerSubject != precondition.OwnerSubject {
-			return Account{}, ErrConnectAccountMoved
+		if err := precondition.validateAccount(*current); err != nil {
+			return Account{}, err
 		}
 		before := copyAccount(*current)
+		oldMemberCredentials := s.memberCredentials
 		current.ClientID = config.ClientID
 		current.ClientSecret = config.ClientSecret
 		current.Scope = config.Scope
+		if before.ClientID != "" && oauthClientBindingChanged(before, *current) {
+			s.memberCredentials = slices.DeleteFunc(slices.Clone(s.memberCredentials), func(c *MemberCredential) bool {
+				return c.Account == name
+			})
+		}
 		if err := s.saveLocked(); err != nil {
 			*current = before
+			s.memberCredentials = oldMemberCredentials
 			return Account{}, err
 		}
 		return copyAccount(*current), nil
@@ -1668,12 +1906,19 @@ func (s *FileStore) Delete(_ context.Context, name, expectedIncarnationID string
 			}
 			oldMemberCredentials := s.memberCredentials
 			oldLinkedAccounts := s.linkedAccounts
+			oldToolReviews := s.toolReviews
+			s.toolReviews = slices.DeleteFunc(slices.Clone(s.toolReviews), func(review ToolReview) bool { return review.Account == name })
 			s.linkedAccounts = slices.DeleteFunc(slices.Clone(s.linkedAccounts), func(record *LinkedAccountRecord) bool { return record != nil && record.ConnectionID == name })
 			s.memberCredentials = slices.DeleteFunc(slices.Clone(s.memberCredentials), func(c *MemberCredential) bool { return c.Account == name })
 			s.accounts = append(s.accounts[:i], s.accounts[i+1:]...)
 			for _, connector := range s.connectors {
-				delete(connector.Tools, name)
-				delete(connector.Approval, name)
+				_, inTools := connector.Tools[name]
+				_, inApproval := connector.Approval[name]
+				if inTools || inApproval {
+					delete(connector.Tools, name)
+					delete(connector.Approval, name)
+					connector.Revision = connectorRevision(*connector) + 1
+				}
 			}
 			for _, ns := range s.namespaces {
 				kept := make([]string, 0, len(ns.Accounts))
@@ -1696,6 +1941,7 @@ func (s *FileStore) Delete(_ context.Context, name, expectedIncarnationID string
 				s.namespaces = oldNamespaces
 				s.memberCredentials = oldMemberCredentials
 				s.linkedAccounts = oldLinkedAccounts
+				s.toolReviews = oldToolReviews
 				return err
 			}
 			return nil
@@ -1720,7 +1966,8 @@ func (s *FileStore) PutMemberCredential(_ context.Context, credential MemberCred
 	defer s.mu.Unlock()
 	live := false
 	for _, a := range s.accounts {
-		live = live || (a.Name == credential.Account && credential.IncarnationID != "" && a.IncarnationID == credential.IncarnationID)
+		live = live || (a.Name == credential.Account && credential.IncarnationID != "" &&
+			a.IncarnationID == credential.IncarnationID && a.MemberCredentials && !a.IsPersonal())
 	}
 	if !live || credential.Subject == "" {
 		return ErrAccountIncarnation
@@ -1752,6 +1999,42 @@ func (s *FileStore) DeleteMemberCredential(_ context.Context, account, subject s
 		return err
 	}
 	return nil
+}
+
+func (s *FileStore) DeleteAccountMemberCredentials(_ context.Context, account string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	before := s.memberCredentials
+	s.memberCredentials = slices.DeleteFunc(slices.Clone(s.memberCredentials), func(c *MemberCredential) bool {
+		return c.Account == account
+	})
+	deleted := len(before) - len(s.memberCredentials)
+	if deleted == 0 {
+		return 0, nil
+	}
+	if err := s.saveLocked(); err != nil {
+		s.memberCredentials = before
+		return 0, err
+	}
+	return deleted, nil
+}
+
+func (s *FileStore) DeleteSubjectMemberCredentials(_ context.Context, subject string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	before := s.memberCredentials
+	s.memberCredentials = slices.DeleteFunc(slices.Clone(s.memberCredentials), func(c *MemberCredential) bool {
+		return c.Subject == subject
+	})
+	deleted := len(before) - len(s.memberCredentials)
+	if deleted == 0 {
+		return 0, nil
+	}
+	if err := s.saveLocked(); err != nil {
+		s.memberCredentials = before
+		return 0, err
+	}
+	return deleted, nil
 }
 
 // UpdateAccountPolicy applies curation/presentation changes under the exact
@@ -1797,9 +2080,14 @@ func (s *FileStore) UpdateAccountPolicy(_ context.Context, name string, precondi
 			account.ReadOnly = *mutation.ReadOnly
 			changed = true
 		}
-		if mutation.MemberCredentials != nil && account.MemberCredentials != *mutation.MemberCredentials {
-			account.MemberCredentials = *mutation.MemberCredentials
-			changed = true
+		if mutation.MemberCredentials != nil {
+			if *mutation.MemberCredentials && account.IsPersonal() {
+				return Account{}, fmt.Errorf("%w: personal connections cannot use each member's own account", ErrInvalidConnectionScope)
+			}
+			if account.MemberCredentials != *mutation.MemberCredentials {
+				account.MemberCredentials = *mutation.MemberCredentials
+				changed = true
+			}
 		}
 		if !changed {
 			return copyAccount(*account), nil
@@ -1809,8 +2097,15 @@ func (s *FileStore) UpdateAccountPolicy(_ context.Context, name string, precondi
 		// every durable policy change also makes a failed live rebuild fail
 		// closed instead of letting an old cached handler outlive the write.
 		account.Revision++
+		oldMemberCredentials := s.memberCredentials
+		if before.MemberCredentials && !account.MemberCredentials {
+			s.memberCredentials = slices.DeleteFunc(slices.Clone(s.memberCredentials), func(c *MemberCredential) bool {
+				return c.Account == account.Name
+			})
+		}
 		if err := s.saveLocked(); err != nil {
 			*account = before
+			s.memberCredentials = oldMemberCredentials
 			return Account{}, err
 		}
 		return copyAccount(*account), nil
@@ -1851,15 +2146,19 @@ func (s *FileStore) SetMeta(_ context.Context, name, label, group string) error 
 }
 
 // UpdatePortableAccountConfig atomically applies only secret-free portable
-// metadata to an existing account. In particular, it ignores all ownership
-// fields from the imported snapshot so a config export made before a move
-// cannot later restore the old connection namespace.
+// metadata to an existing shared account. In particular, it ignores all
+// ownership fields from the imported snapshot so a config export made before a
+// move cannot later restore the old connection namespace, rejects personal
+// accounts, and advances Revision when a field actually changes.
 func (s *FileStore) UpdatePortableAccountConfig(_ context.Context, name string, update PortableAccountConfig) (Account, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, account := range s.accounts {
 		if account == nil || account.Name != name {
 			continue
+		}
+		if account.IsPersonal() {
+			return Account{}, fmt.Errorf("%w: %s", ErrPersonalAccountExposure, name)
 		}
 		before := copyAccount(*account)
 		update.Label = strings.TrimSpace(update.Label)
@@ -1868,11 +2167,22 @@ func (s *FileStore) UpdatePortableAccountConfig(_ context.Context, name string, 
 			!equalAccountURL(account.URL, update.URL) {
 			return Account{}, ErrConnectAccountURLChanged
 		}
+		disabled := append([]string(nil), update.DisabledTools...)
+		overrides := copyAccount(Account{ToolOverrides: update.ToolOverrides}).ToolOverrides
+		changed := account.Label != update.Label ||
+			account.URL != update.URL ||
+			account.ReadOnly != update.ReadOnly ||
+			!sameStrings(account.DisabledTools, disabled) ||
+			!sameToolOverrides(account.ToolOverrides, overrides)
+		if !changed {
+			return copyAccount(*account), nil
+		}
 		account.Label = update.Label
 		account.URL = update.URL
 		account.ReadOnly = update.ReadOnly
-		account.DisabledTools = append([]string(nil), update.DisabledTools...)
-		account.ToolOverrides = copyAccount(Account{ToolOverrides: update.ToolOverrides}).ToolOverrides
+		account.DisabledTools = disabled
+		account.ToolOverrides = overrides
+		account.Revision++
 		if err := s.saveLocked(); err != nil {
 			*account = before
 			return Account{}, err
@@ -1979,8 +2289,13 @@ func (s *FileStore) removePersonalAccountExposureLocked(name string) {
 		if connector == nil {
 			continue
 		}
-		delete(connector.Tools, name)
-		delete(connector.Approval, name)
+		_, inTools := connector.Tools[name]
+		_, inApproval := connector.Approval[name]
+		if inTools || inApproval {
+			delete(connector.Tools, name)
+			delete(connector.Approval, name)
+			connector.Revision = connectorRevision(*connector) + 1
+		}
 	}
 	for _, ns := range s.namespaces {
 		if ns == nil {
@@ -2212,12 +2527,148 @@ func (s *FileStore) UpsertConnector(_ context.Context, c VirtualConnector) error
 	cp := copyConnector(c)
 	for i, x := range s.connectors {
 		if x.Slug == c.Slug {
+			prev := x
+			if sameVirtualConnector(*x, cp) && x.Epoch == cp.Epoch {
+				return nil
+			}
+			cp.Revision = connectorRevision(*x) + 1
 			s.connectors[i] = &cp
-			return s.saveLocked()
+			if err := s.saveLocked(); err != nil {
+				s.connectors[i] = prev
+				return err
+			}
+			return nil
 		}
 	}
+	cp.Revision = 1
 	s.connectors = append(s.connectors, &cp)
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		s.connectors = s.connectors[:len(s.connectors)-1]
+		return err
+	}
+	return nil
+}
+
+func (s *FileStore) CreateConnector(_ context.Context, c VirtualConnector) (VirtualConnector, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.rejectPersonalConnectorAccountsLocked(c.Tools); err != nil {
+		return VirtualConnector{}, err
+	}
+	if err := s.rejectPersonalConnectorAccountsLocked(c.Approval); err != nil {
+		return VirtualConnector{}, err
+	}
+	for _, ns := range s.namespaces {
+		if ns.Slug == c.Slug {
+			return VirtualConnector{}, fmt.Errorf("%w: %s", ErrEndpointCollision, c.Slug)
+		}
+	}
+	for _, existing := range s.connectors {
+		if existing.Slug == c.Slug {
+			return VirtualConnector{}, ErrConnectorExists
+		}
+	}
+	cp := copyConnector(c)
+	cp.Revision = 1
+	s.connectors = append(s.connectors, &cp)
+	if err := s.saveLocked(); err != nil {
+		s.connectors = s.connectors[:len(s.connectors)-1]
+		return VirtualConnector{}, err
+	}
+	return copyConnector(cp), nil
+}
+
+func (s *FileStore) UpdateConnector(_ context.Context, update VirtualConnector, precondition *ConnectorPrecondition) (VirtualConnector, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, existing := range s.connectors {
+		if existing.Slug != update.Slug {
+			continue
+		}
+		if precondition != nil && !connectorPreconditionMatches(*existing, *precondition) {
+			if existing.Epoch != precondition.Generation {
+				return VirtualConnector{}, ErrEndpointGeneration
+			}
+			return VirtualConnector{}, ErrConnectorRevision
+		}
+		if err := s.rejectPersonalConnectorAccountsLocked(update.Tools); err != nil {
+			return VirtualConnector{}, err
+		}
+		if err := s.rejectPersonalConnectorAccountsLocked(update.Approval); err != nil {
+			return VirtualConnector{}, err
+		}
+		cp := copyConnector(update)
+		cp.Epoch = existing.Epoch
+		if sameVirtualConnector(*existing, cp) {
+			return copyConnector(*existing), nil
+		}
+		prev := existing
+		cp.Revision = connectorRevision(*existing) + 1
+		s.connectors[i] = &cp
+		if err := s.saveLocked(); err != nil {
+			s.connectors[i] = prev
+			return VirtualConnector{}, err
+		}
+		return copyConnector(cp), nil
+	}
+	return VirtualConnector{}, ErrConnectorNotFound
+}
+
+func (s *FileStore) RotateConnectorTokens(_ context.Context, slug string, precondition ConnectorPrecondition, nextGeneration string) (VirtualConnector, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, existing := range s.connectors {
+		if existing.Slug != slug {
+			continue
+		}
+		if !connectorPreconditionMatches(*existing, precondition) {
+			if existing.Epoch != precondition.Generation {
+				return VirtualConnector{}, "", ErrEndpointGeneration
+			}
+			return VirtualConnector{}, "", ErrConnectorRevision
+		}
+		retiring := existing.Epoch
+		if nextGeneration == "" || nextGeneration == retiring {
+			nextGeneration = newEndpointEpoch()
+		}
+		prev := existing
+		cp := copyConnector(*existing)
+		cp.Epoch = nextGeneration
+		cp.Revision = connectorRevision(*existing) + 1
+		s.connectors[i] = &cp
+		if err := s.saveLocked(); err != nil {
+			s.connectors[i] = prev
+			return VirtualConnector{}, "", err
+		}
+		return copyConnector(cp), retiring, nil
+	}
+	return VirtualConnector{}, "", ErrConnectorNotFound
+}
+
+func (s *FileStore) DeleteConnectorChecked(_ context.Context, slug string, precondition ConnectorPrecondition) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, c := range s.connectors {
+		if c.Slug != slug {
+			continue
+		}
+		if !connectorPreconditionMatches(*c, precondition) {
+			if c.Epoch != precondition.Generation {
+				return "", ErrEndpointGeneration
+			}
+			return "", ErrConnectorRevision
+		}
+		removed := c
+		s.connectors = append(s.connectors[:i], s.connectors[i+1:]...)
+		if err := s.saveLocked(); err != nil {
+			s.connectors = append(s.connectors, nil)
+			copy(s.connectors[i+1:], s.connectors[i:])
+			s.connectors[i] = removed
+			return "", err
+		}
+		return removed.Epoch, nil
+	}
+	return "", ErrConnectorNotFound
 }
 
 func (s *FileStore) rejectPersonalConnectorAccountsLocked(m map[string][]string) error {
@@ -2318,7 +2769,7 @@ func (s *FileStore) CreateNamespace(_ context.Context, ns Namespace) error {
 		ns.Revision = 1
 	}
 	if ns.Epoch == "" {
-		ns.Epoch = newEpoch()
+		ns.Epoch = newEndpointEpoch()
 	}
 	cp := copyNamespace(ns)
 	s.namespaces = append(s.namespaces, &cp)
@@ -2440,6 +2891,32 @@ func (s *FileStore) RemoveNamespaceAccount(_ context.Context, slug, account stri
 	return Namespace{}, ErrNamespaceNotFound
 }
 
+func (s *FileStore) RotateNamespaceTokens(_ context.Context, slug string, precondition NamespacePrecondition, nextGeneration string) (Namespace, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, ns := range s.namespaces {
+		if ns.Slug != slug {
+			continue
+		}
+		if !namespacePreconditionMatches(*ns, precondition) {
+			return Namespace{}, "", ErrNamespaceRevision
+		}
+		retiring := ns.Epoch
+		if nextGeneration == "" || nextGeneration == retiring {
+			nextGeneration = newEndpointEpoch()
+		}
+		oldEpoch, oldRevision := ns.Epoch, ns.Revision
+		ns.Epoch = nextGeneration
+		ns.Revision++
+		if err := s.saveLocked(); err != nil {
+			ns.Epoch, ns.Revision = oldEpoch, oldRevision
+			return Namespace{}, "", err
+		}
+		return copyNamespace(*ns), retiring, nil
+	}
+	return Namespace{}, "", ErrNamespaceNotFound
+}
+
 func (s *FileStore) DeleteNamespace(_ context.Context, slug string, precondition NamespacePrecondition) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2509,22 +2986,23 @@ func prepareConnectionNamespaceForCreate(ns *ConnectionNamespace) error {
 	if ns.ID == "" {
 		ns.ID = newConnectionNamespaceID()
 	}
-	ns.Label = strings.TrimSpace(ns.Label)
-	if ns.Label == "" {
-		return errors.New("connection namespace label is required")
+	label, err := validateConnectionNamespaceLabel(ns.Label)
+	if err != nil {
+		return err
 	}
+	ns.Label = label
 	ns.Slug = normalizeConnectionNamespaceSlug(ns.Slug)
 	if ns.Slug == "" {
 		ns.Slug = normalizeConnectionNamespaceSlug(ns.Label)
 	}
 	if ns.Slug == "" {
-		return errors.New("connection namespace slug is required")
+		return fmt.Errorf("%w: connection namespace label must include at least one letter or number", ErrConnectionNamespaceInvalid)
 	}
 	ns.CreatedBy = strings.TrimSpace(ns.CreatedBy)
 	ns.OwnerSubject = strings.TrimSpace(ns.OwnerSubject)
 	if ns.OwnerSubject != "" {
 		if !validActorIdentifier(ns.OwnerSubject) {
-			return errors.New("invalid personal folder owner")
+			return fmt.Errorf("%w: invalid personal folder owner", ErrConnectionNamespaceInvalid)
 		}
 		ns.ManagerGrants = []ConnectionNamespaceManagerGrant{{Subject: ns.OwnerSubject}}
 	}
@@ -2587,9 +3065,9 @@ func (s *FileStore) UpdateConnectionNamespace(_ context.Context, update Connecti
 	if ns.OwnerSubject != "" && !sameManagerGrants(normalizedManagerGrants(update.ManagerGrants), []ConnectionNamespaceManagerGrant{{Subject: ns.OwnerSubject}}) {
 		return ConnectionNamespace{}, errors.New("personal folders cannot delegate management")
 	}
-	label := strings.TrimSpace(update.Label)
-	if label == "" {
-		return ConnectionNamespace{}, errors.New("connection namespace label is required")
+	label, err := validateConnectionNamespaceLabel(update.Label)
+	if err != nil {
+		return ConnectionNamespace{}, err
 	}
 	grants := normalizedManagerGrants(update.ManagerGrants)
 	if ns.Label == label && sameManagerGrants(ns.ManagerGrants, grants) {
@@ -2649,7 +3127,7 @@ func (s *FileStore) DeleteConnectionNamespace(_ context.Context, id string, prec
 			}
 			for _, namespaceID := range client.ConnectionNamespaceIDs {
 				if namespaceID == id {
-					return ErrConnectionNamespaceInUse
+					return ErrConnectionNamespaceInUseByClients
 				}
 			}
 		}

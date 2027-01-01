@@ -253,12 +253,12 @@ func exerciseGovernedGrant(t *testing.T, store governedConnectionStore, suffix s
 	}
 	result, pending = startWrite()
 	ownerRequest(http.MethodPost, "/control/v1/connection-grants/"+grant.ID+"/revoke", fmt.Sprintf(`{"revision":%d}`, grant.Revision), http.StatusOK)
-	if _, err := g.DecideWithMetadata(ctx, pending.ID, ApprovalDecision{Status: ApprovalApproved, Actor: a.OwnerSubject}); err != nil {
-		t.Fatal(err)
+	if _, err := g.DecideWithMetadata(ctx, pending.ID, ApprovalDecision{Status: ApprovalApproved, Actor: a.OwnerSubject}); !errors.Is(err, ErrApprovalNotPending) {
+		t.Fatalf("decide after grant revoke = %v, want ErrApprovalNotPending", err)
 	}
 	select {
 	case body := <-result:
-		if !strings.Contains(body, "no longer available") {
+		if !strings.Contains(body, "no longer available") && !strings.Contains(body, "cancelled") {
 			t.Fatalf("revoked parked call: %s", body)
 		}
 	case <-time.After(3 * time.Second):
@@ -267,6 +267,108 @@ func exerciseGovernedGrant(t *testing.T, store governedConnectionStore, suffix s
 	if writes.Load() != 1 {
 		t.Fatal("revoked grant dispatched after approval")
 	}
+	// Create a new active grant to verify duplicate prevention, in-place PATCH,
+	// parked-write refusal after tool removal, and source-change/replacement detection.
+	shareActive, _ := json.Marshal(map[string]any{"name": "Selected project tools", "connectionId": a.Name, "recipientKind": "subject", "recipientRef": client.Subject, "recipientSubjects": []string{client.Subject}, "tools": []string{"get_item", "update_item"}, "expiresAt": time.Now().Add(time.Hour)})
+	if err := json.Unmarshal([]byte(ownerRequest(http.MethodPost, "/control/v1/connection-grants", string(shareActive), http.StatusCreated)), &grant); err != nil || grant.ID == "" {
+		t.Fatalf("decode recreated grant: %v", err)
+	}
+	if dupBody := ownerRequest(http.MethodPost, "/control/v1/connection-grants", string(shareActive), http.StatusConflict); !strings.Contains(dupBody, controlCodeAlreadyExists) {
+		t.Fatalf("duplicate active subject grant = %s; want %s", dupBody, controlCodeAlreadyExists)
+	}
+	// Duplicate active team grant is rejected even when it has zero resolved subjects.
+	teamGrant, err := store.CreateConnectionGrant(ctx, ConnectionGrant{
+		Name: "Team share", ConnectionID: a.Name, IncarnationID: a.IncarnationID, OwnerSubject: a.OwnerSubject,
+		CreatedBy: a.OwnerSubject, RecipientKind: "team", RecipientRef: "team_dup_" + suffix, RecipientSubjects: []string{client.Subject},
+		Tools: []string{"get_item"}, ExpiresAt: time.Now().Add(time.Hour),
+	}, accountPolicyPrecondition(a))
+	if err != nil {
+		t.Fatalf("create team grant: %v", err)
+	}
+	if teamGrant, err = store.SetConnectionGrantRecipients(ctx, teamGrant.ID, teamGrant.Revision, []string{}); err != nil {
+		t.Fatalf("empty team recipients: %v", err)
+	}
+	if _, err := store.CreateConnectionGrant(ctx, ConnectionGrant{
+		Name: "Team share dup", ConnectionID: a.Name, IncarnationID: a.IncarnationID, OwnerSubject: a.OwnerSubject,
+		CreatedBy: a.OwnerSubject, RecipientKind: "team", RecipientRef: "team_dup_" + suffix, RecipientSubjects: []string{client.Subject},
+		Tools: []string{"get_item"}, ExpiresAt: time.Now().Add(time.Hour),
+	}, accountPolicyPrecondition(a)); !errors.Is(err, ErrConnectionGrantExists) {
+		t.Fatalf("duplicate empty team grant err = %v; want ErrConnectionGrantExists", err)
+	}
+	// PATCH validation and access control: recipient cannot patch, stale revision and unknown tool fail.
+	newExpiry := time.Now().Add(2 * time.Hour).UTC()
+	patchBody := func(rev int64, tools []string) string {
+		raw, _ := json.Marshal(map[string]any{"revision": rev, "tools": tools, "expiresAt": newExpiry})
+		return string(raw)
+	}
+	request(http.MethodPatch, "/api/connection-grants/"+grant.ID, patchBody(grant.Revision, []string{"get_item"}), http.StatusNotFound)
+	ownerRequest(http.MethodPatch, "/control/v1/connection-grants/"+grant.ID, patchBody(grant.Revision+9, []string{"get_item"}), http.StatusConflict)
+	ownerRequest(http.MethodPatch, "/control/v1/connection-grants/"+grant.ID, patchBody(grant.Revision, []string{"nonexistent_tool"}), http.StatusBadRequest)
+	// Removing update_item while a write is parked prevents dispatch even after approval.
+	result, pending = startWrite()
+	if err := json.Unmarshal([]byte(ownerRequest(http.MethodPatch, "/control/v1/connection-grants/"+grant.ID, patchBody(grant.Revision, []string{"get_item", "get_private"}), http.StatusOK)), &grant); err != nil {
+		t.Fatalf("decode patched grant: %v", err)
+	}
+	if grant.Revision != 2 || !slices.Equal(grant.Tools, []string{"get_item", "get_private"}) {
+		t.Fatalf("patched grant = %+v", grant)
+	}
+	if _, err := g.DecideWithMetadata(ctx, pending.ID, ApprovalDecision{Status: ApprovalApproved, Actor: a.OwnerSubject}); !errors.Is(err, ErrApprovalNotPending) {
+		t.Fatalf("decide after removing tool from grant = %v, want ErrApprovalNotPending", err)
+	}
+	select {
+	case body := <-result:
+		if !strings.Contains(body, "no longer available") && !strings.Contains(body, "cancelled") {
+			t.Fatalf("removed-tool parked write dispatched: %s", body)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("removed-tool parked write did not finish")
+	}
+	if writes.Load() != 1 {
+		t.Fatal("removed tool dispatched after approval")
+	}
+	names = clientEndpointToolNames(t, g, client.Slug)
+	if !slices.Contains(names, a.Name+"__get_private") || slices.Contains(names, a.Name+"__update_item") {
+		t.Fatalf("PATCH did not update live MCP projection: %v", names)
+	}
+	// Bump account revision (same incarnation): grant reports sourceChanged and pauses until PATCH re-syncs.
+	newToken := "never-shared-rotated"
+	if _, err := store.SetBearerToken(ctx, a.Name, a.IncarnationID, newToken, "usr_test", a.Revision); err != nil {
+		t.Fatalf("bump account revision: %v", err)
+	}
+	a, _ = store.Account(a.Name)
+	g.mu.Lock()
+	for i := range g.cached[a.Name] {
+		g.cached[a.Name][i].accountRevision = a.Revision
+	}
+	g.mu.Unlock()
+	var listed []ConnectionGrant
+	if err := json.Unmarshal([]byte(ownerRequest(http.MethodGet, "/control/v1/connection-grants", "", http.StatusOK)), &listed); err != nil {
+		t.Fatalf("decode listed grants: %v", err)
+	}
+	var paused ConnectionGrant
+	for _, item := range listed {
+		if item.ID == grant.ID {
+			paused = item
+		}
+	}
+	if !paused.SourceChanged || paused.SourceReplaced {
+		t.Fatalf("expected sourceChanged=true sourceReplaced=false after revision bump: %+v", paused)
+	}
+	if _, ok := g.clientMayUseGrantedTool(ctx, client.Slug, grant.ID, a, "get_item"); ok {
+		t.Fatal("paused grant after account edit still allowed dispatch")
+	}
+	if err := json.Unmarshal([]byte(ownerRequest(http.MethodPatch, "/control/v1/connection-grants/"+grant.ID, patchBody(grant.Revision, []string{"get_item"}), http.StatusOK)), &grant); err != nil {
+		t.Fatalf("decode resynced grant: %v", err)
+	}
+	if grant.SourceChanged || grant.SourceReplaced || grant.SourceRevision != a.Revision {
+		t.Fatalf("PATCH did not re-sync source revision: %+v (want rev %d)", grant, a.Revision)
+	}
+	if _, ok := g.clientMayUseGrantedTool(ctx, client.Slug, grant.ID, a, "get_item"); !ok {
+		t.Fatal("re-synced grant did not restore dispatch")
+	}
+	// Clean up before existing revoke/replacement checks.
+	ownerRequest(http.MethodPost, "/control/v1/connection-grants/"+grant.ID+"/revoke", fmt.Sprintf(`{"revision":%d}`, grant.Revision), http.StatusOK)
+	ownerRequest(http.MethodPost, "/control/v1/connection-grants/"+teamGrant.ID+"/revoke", fmt.Sprintf(`{"revision":%d}`, teamGrant.Revision), http.StatusOK)
 	staleResult, err := staleRead(ctx, staleRequest)
 	staleBody, _ := json.Marshal(staleResult)
 	if err != nil || staleResult == nil || !staleResult.IsError || !strings.Contains(string(staleBody), "no longer available") {
@@ -328,6 +430,20 @@ func exerciseGovernedGrant(t *testing.T, store governedConnectionStore, suffix s
 	if connectionGrantAllows(grant, replacement, client.Subject, "get_item", time.Now()) {
 		t.Fatal("grant inherited replacement credential")
 	}
+	var afterReplace []ConnectionGrant
+	if err := json.Unmarshal([]byte(ownerRequest(http.MethodGet, "/control/v1/connection-grants", "", http.StatusOK)), &afterReplace); err != nil {
+		t.Fatalf("decode grants after replacement: %v", err)
+	}
+	var replacedGrant ConnectionGrant
+	for _, item := range afterReplace {
+		if item.ID == grant.ID {
+			replacedGrant = item
+		}
+	}
+	if !replacedGrant.SourceChanged || !replacedGrant.SourceReplaced {
+		t.Fatalf("expected sourceChanged=true sourceReplaced=true after replacement: %+v", replacedGrant)
+	}
+	ownerRequest(http.MethodPatch, "/control/v1/connection-grants/"+grant.ID, patchBody(grant.Revision, []string{"get_item"}), http.StatusConflict)
 	self := grant
 	self.ID = "cgr_self_" + suffix
 	self.IncarnationID, self.SourceRevision = replacement.IncarnationID, replacement.Revision
@@ -487,5 +603,221 @@ func TestConnectionGrantExpiryAndNarrowToolIdentity(t *testing.T) {
 	}
 	if connectionGrantAllows(g, a, "usr_recipient", "get_item", g.ExpiresAt) || connectionGrantAllows(g, a, "usr_recipient", "get_private", now) || connectionGrantAllows(g, a, "usr_other", "get_item", now) {
 		t.Fatal("expiry/tool/subject boundary bypassed")
+	}
+}
+
+func TestConnectionGrantValidationCallerDelegatedAndRevokeRevision(t *testing.T) {
+	mux, store, g, key, now, _, _ := hostedNamespaceConsole(t)
+	ctx := context.Background()
+	a, ok := store.Account("private_notion")
+	if !ok {
+		t.Fatal("missing private_notion fixture account")
+	}
+	g.mu.Lock()
+	g.cached[a.Name] = []cachedTool{{tool: mcp.NewTool(a.Name + "__get_item"), sourceName: "get_item", accountIncarnationID: a.IncarnationID, accountRevision: a.Revision, accountURL: a.URL}}
+	g.mu.Unlock()
+
+	for _, badName := range []string{"Line\nBreak", "Bell\x07Name", "Bidi\u202eOverride", "Bad\xffUTF8"} {
+		candidate := ConnectionGrant{
+			Name:              badName,
+			ConnectionID:      a.Name,
+			IncarnationID:     a.IncarnationID,
+			OwnerSubject:      a.OwnerSubject,
+			CreatedBy:         "usr_owner",
+			RecipientKind:     "subject",
+			RecipientRef:      "usr_operator",
+			RecipientSubjects: []string{"usr_operator"},
+			Tools:             []string{"get_item"},
+			ExpiresAt:         time.Now().Add(time.Hour).UTC(),
+		}
+		if _, err := normalizeConnectionGrant(candidate); !errors.Is(err, ErrConnectionGrantInvalid) {
+			t.Fatalf("normalizeConnectionGrant(%q) = %v, want ErrConnectionGrantInvalid", badName, err)
+		}
+		if badName != "Bad\xffUTF8" {
+			raw, _ := json.Marshal(map[string]any{
+				"name":              badName,
+				"connectionId":      a.Name,
+				"recipientKind":     "subject",
+				"recipientRef":      "usr_operator",
+				"recipientSubjects": []string{"usr_operator"},
+				"tools":             []string{"get_item"},
+				"expiresAt":         time.Now().Add(time.Hour).UTC(),
+			})
+			if rec := hostedNamespaceRequest(t, mux, key, now, "usr_owner", "owner", http.MethodPost, "/control/v1/connection-grants", string(raw)); rec.Code != http.StatusBadRequest {
+				t.Fatalf("POST bad name %q status = %d body=%s", badName, rec.Code, rec.Body.String())
+			}
+		}
+	}
+
+	// Create a valid grant, then revoke it and verify revision >= 1 is enforced on replay.
+	validBody, _ := json.Marshal(map[string]any{
+		"id":                "cgr_revoke_rev",
+		"name":              "Read item",
+		"connectionId":      a.Name,
+		"recipientKind":     "subject",
+		"recipientRef":      "usr_operator",
+		"recipientSubjects": []string{"usr_operator"},
+		"tools":             []string{"get_item"},
+		"expiresAt":         time.Now().Add(time.Hour).UTC(),
+	})
+	if rec := hostedNamespaceRequest(t, mux, key, now, "usr_owner", "owner", http.MethodPost, "/control/v1/connection-grants", string(validBody)); rec.Code != http.StatusCreated {
+		t.Fatalf("create grant status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := hostedNamespaceRequest(t, mux, key, now, "usr_owner", "owner", http.MethodPost, "/control/v1/connection-grants/cgr_revoke_rev/revoke", `{"revision":1}`); rec.Code != http.StatusOK {
+		t.Fatalf("first revoke status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := hostedNamespaceRequest(t, mux, key, now, "usr_owner", "owner", http.MethodPost, "/control/v1/connection-grants/cgr_revoke_rev/revoke", `{"revision":0}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("revoke revision=0 on revoked grant status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	replay := hostedNamespaceRequest(t, mux, key, now, "usr_owner", "owner", http.MethodPost, "/control/v1/connection-grants/cgr_revoke_rev/revoke", `{"revision":1}`)
+	if replay.Code != http.StatusOK {
+		t.Fatalf("idempotent revoke status=%d body=%s", replay.Code, replay.Body.String())
+	}
+	var replayedGrant ConnectionGrant
+	if err := json.Unmarshal(replay.Body.Bytes(), &replayedGrant); err != nil {
+		t.Fatal(err)
+	}
+	if replayedGrant.Revision != 2 || replayedGrant.RevokedAt == nil {
+		t.Fatalf("replayed grant changed unexpectedly: %+v", replayedGrant)
+	}
+
+	// FileStore CreateConnectionGrant and UpdateConnectionGrant reject CallerDelegated accounts under lock.
+	delegated := Account{
+		Name:            "delegated_src",
+		Label:           "Delegated Source",
+		URL:             "https://example.com/delegated",
+		ConnectionScope: ConnectionScopeShared,
+		CallerDelegated: true,
+	}
+	if err := store.Create(ctx, delegated); err != nil {
+		t.Fatal(err)
+	}
+	delegated, _ = store.Account("delegated_src")
+	delegatedGrant := ConnectionGrant{
+		Name:              "Blocked delegated share",
+		ConnectionID:      delegated.Name,
+		IncarnationID:     delegated.IncarnationID,
+		OwnerSubject:      delegated.OwnerSubject,
+		CreatedBy:         "usr_owner",
+		RecipientKind:     "subject",
+		RecipientRef:      "usr_operator",
+		RecipientSubjects: []string{"usr_operator"},
+		Tools:             []string{"get_item"},
+		ExpiresAt:         time.Now().Add(time.Hour).UTC(),
+	}
+	if _, err := store.CreateConnectionGrant(ctx, delegatedGrant, accountPolicyPrecondition(delegated)); !errors.Is(err, ErrAccountPolicyPrecondition) {
+		t.Fatalf("FileStore.CreateConnectionGrant(CallerDelegated) = %v, want ErrAccountPolicyPrecondition", err)
+	}
+
+	// Transition an existing shared account to CallerDelegated and verify UpdateConnectionGrant fails closed.
+	shared := Account{
+		Name:            "shared_transition",
+		Label:           "Shared Transition",
+		URL:             "https://example.com/shared-transition",
+		ConnectionScope: ConnectionScopeShared,
+	}
+	if err := store.Create(ctx, shared); err != nil {
+		t.Fatal(err)
+	}
+	shared, _ = store.Account("shared_transition")
+	created, err := store.CreateConnectionGrant(ctx, ConnectionGrant{
+		Name:              "Initial share",
+		ConnectionID:      shared.Name,
+		IncarnationID:     shared.IncarnationID,
+		OwnerSubject:      shared.OwnerSubject,
+		CreatedBy:         "usr_owner",
+		RecipientKind:     "subject",
+		RecipientRef:      "usr_operator",
+		RecipientSubjects: []string{"usr_operator"},
+		Tools:             []string{"get_item"},
+		ExpiresAt:         time.Now().Add(time.Hour).UTC(),
+	}, accountPolicyPrecondition(shared))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.mu.Lock()
+	for _, item := range store.accounts {
+		if item != nil && item.Name == shared.Name {
+			item.CallerDelegated = true
+			shared = *item
+		}
+	}
+	store.mu.Unlock()
+	if _, err := store.UpdateConnectionGrant(ctx, created.ID, created.Revision, []string{"get_item"}, time.Now().Add(2*time.Hour).UTC(), accountPolicyPrecondition(shared)); !errors.Is(err, ErrAccountPolicyPrecondition) {
+		t.Fatalf("FileStore.UpdateConnectionGrant(CallerDelegated) = %v, want ErrAccountPolicyPrecondition", err)
+	}
+}
+
+func TestPgConnectionGrantCallerDelegatedPrecondition(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set TEST_DATABASE_URL")
+	}
+	store, err := NewPgStore(context.Background(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	ctx := context.Background()
+	suffix := newPgFixtureSuffix()
+	delegatedName := "delegated_grant_" + suffix
+	transitionName := "transition_grant_" + suffix
+	t.Cleanup(func() {
+		grants, _ := store.ConnectionGrants(ctx)
+		for _, g := range grants {
+			if g.ConnectionID == delegatedName || g.ConnectionID == transitionName {
+				_, _ = store.pool.Exec(ctx, `DELETE FROM narthex_connection_grants WHERE id=$1`, g.ID)
+			}
+		}
+		_, _ = store.pool.Exec(ctx, `DELETE FROM narthex_accounts WHERE name=ANY($1)`, []string{delegatedName, transitionName})
+	})
+
+	delegated := Account{Name: delegatedName, Label: "Delegated", URL: "https://example.com/pg-delegated", ConnectionScope: ConnectionScopeShared, CallerDelegated: true}
+	if err := store.Create(ctx, delegated); err != nil {
+		t.Fatal(err)
+	}
+	delegated, _ = store.Account(delegatedName)
+	_, err = store.CreateConnectionGrant(ctx, ConnectionGrant{
+		Name:              "Blocked delegated share",
+		ConnectionID:      delegated.Name,
+		IncarnationID:     delegated.IncarnationID,
+		OwnerSubject:      delegated.OwnerSubject,
+		CreatedBy:         "usr_owner",
+		RecipientKind:     "subject",
+		RecipientRef:      "usr_operator",
+		RecipientSubjects: []string{"usr_operator"},
+		Tools:             []string{"get_item"},
+		ExpiresAt:         time.Now().Add(time.Hour).UTC(),
+	}, accountPolicyPrecondition(delegated))
+	if !errors.Is(err, ErrAccountPolicyPrecondition) {
+		t.Fatalf("PgStore.CreateConnectionGrant(CallerDelegated) = %v, want ErrAccountPolicyPrecondition", err)
+	}
+
+	transition := Account{Name: transitionName, Label: "Transition", URL: "https://example.com/pg-transition", ConnectionScope: ConnectionScopeShared}
+	if err := store.Create(ctx, transition); err != nil {
+		t.Fatal(err)
+	}
+	transition, _ = store.Account(transitionName)
+	created, err := store.CreateConnectionGrant(ctx, ConnectionGrant{
+		Name:              "Initial share",
+		ConnectionID:      transition.Name,
+		IncarnationID:     transition.IncarnationID,
+		OwnerSubject:      transition.OwnerSubject,
+		CreatedBy:         "usr_owner",
+		RecipientKind:     "subject",
+		RecipientRef:      "usr_operator",
+		RecipientSubjects: []string{"usr_operator"},
+		Tools:             []string{"get_item"},
+		ExpiresAt:         time.Now().Add(time.Hour).UTC(),
+	}, accountPolicyPrecondition(transition))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.pool.Exec(ctx, `UPDATE narthex_accounts SET caller_delegated=true WHERE name=$1`, transitionName); err != nil {
+		t.Fatal(err)
+	}
+	transition, _ = store.Account(transitionName)
+	if _, err := store.UpdateConnectionGrant(ctx, created.ID, created.Revision, []string{"get_item"}, time.Now().Add(2*time.Hour).UTC(), accountPolicyPrecondition(transition)); !errors.Is(err, ErrAccountPolicyPrecondition) {
+		t.Fatalf("PgStore.UpdateConnectionGrant(CallerDelegated) = %v, want ErrAccountPolicyPrecondition", err)
 	}
 }

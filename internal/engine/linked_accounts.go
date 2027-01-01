@@ -63,9 +63,13 @@ type LinkedAccountStore interface {
 	MutateLinkedAccount(context.Context, string, string, string, int64, AccountPolicyPrecondition, LinkedAccountMutation) (LinkedAccountRecord, error)
 }
 
+func invalidLinkedAccountLabelRune(r rune) bool {
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029'
+}
+
 func normalizeLinkedAccountName(name string) (string, error) {
 	name = strings.TrimSpace(name)
-	if name == "" || len(name) > 160 || strings.ContainsFunc(name, unicode.IsControl) {
+	if name == "" || len(name) > 160 || strings.ContainsFunc(name, invalidLinkedAccountLabelRune) {
 		return "", ErrLinkedAccountInvalid
 	}
 	return name, nil
@@ -114,10 +118,16 @@ func linkedAccountBoundaryMatches(record LinkedAccountRecord, parent Account) bo
 
 func mutateLinkedAccount(record LinkedAccountRecord, parent Account, mutation LinkedAccountMutation) (LinkedAccountRecord, error) {
 	record.BrowserGrants = slices.Clone(record.BrowserGrants)
-	if mutation.BrowserGrant != nil || mutation.RevokeBrowserClient != "" {
+	if mutation.BrowserGrant != nil {
 		if record.Browser == nil || !linkedAccountBoundaryMatches(record, parent) {
 			return LinkedAccountRecord{}, ErrLinkedAccountInvalid
 		}
+	} else if mutation.RevokeBrowserClient != "" {
+		if record.Browser == nil {
+			return LinkedAccountRecord{}, ErrLinkedAccountInvalid
+		}
+	}
+	if mutation.BrowserGrant != nil || mutation.RevokeBrowserClient != "" {
 		client := mutation.RevokeBrowserClient
 		subject := mutation.RevokeBrowserSubject
 		if mutation.BrowserGrant != nil {

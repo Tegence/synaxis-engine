@@ -111,11 +111,12 @@ type BrowserAccountChoice struct {
 	Available  bool   `json:"available"`
 }
 type BrowserControlResult struct {
-	Accounts   []BrowserAccountChoice `json:"accounts,omitempty"`
-	Status     string                 `json:"status"`
-	ApprovalID string                 `json:"approvalId,omitempty"`
-	Snapshot   *BrowserSnapshot       `json:"snapshot,omitempty"`
-	Message    string                 `json:"message,omitempty"`
+	Accounts     []BrowserAccountChoice `json:"accounts,omitempty"`
+	Status       string                 `json:"status"`
+	PreviousMode string                 `json:"previousMode,omitempty"`
+	ApprovalID   string                 `json:"approvalId,omitempty"`
+	Snapshot     *BrowserSnapshot       `json:"snapshot,omitempty"`
+	Message      string                 `json:"message,omitempty"`
 }
 type browserRuntimeProvider interface {
 	CreateRuntimeSession(context.Context, BrowserProfile) (string, string, error)

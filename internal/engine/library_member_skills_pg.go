@@ -13,7 +13,7 @@ func (s *PgStore) MemberLibrarySkills(ctx context.Context, r LibraryMemberSkillR
 	if err := validateMemberSkillRequest(r); err != nil {
 		return LibraryMemberSkillResponse{}, err
 	}
-	if r.Operation == "shares" || r.Operation == "share" || r.Operation == "revoke-share" {
+	if r.Operation == "shares" || r.Operation == "share" || r.Operation == "update-share" || r.Operation == "revoke-share" {
 		return s.memberSkillSharing(ctx, r)
 	}
 	switch r.Operation {
@@ -25,7 +25,7 @@ func (s *PgStore) MemberLibrarySkills(ctx context.Context, r LibraryMemberSkillR
 		}
 		r.SkillID = created.ID
 	case "version":
-		if _, err := s.createLibrarySkillVersion(ctx, memberSkillVersion(r), memberSkillBundle(r), r); err != nil {
+		if _, err := s.createLibrarySkillVersion(ctx, memberSkillVersion(r), memberSkillBundle(r), "", r); err != nil {
 			return LibraryMemberSkillResponse{}, err
 		}
 	case "bind":

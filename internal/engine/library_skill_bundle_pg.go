@@ -115,7 +115,7 @@ func (s *PgStore) CreateLibrarySkillWithInitialBundle(ctx context.Context, skill
 }
 
 func (s *PgStore) CreateLibrarySkillBundleVersion(ctx context.Context, version LibrarySkillVersion, bundle LibrarySkillBundle) (LibrarySkillVersion, error) {
-	return s.createLibrarySkillVersion(ctx, version, &bundle)
+	return s.createLibrarySkillVersionCAS(ctx, version, &bundle, "")
 }
 
 // LibrarySkillFileBytes reads one file of one exact immutable version and
@@ -392,6 +392,10 @@ func (s *PgStore) backfillLibrarySkillVersionManifests(ctx context.Context) erro
 
 // UpdateLibrarySkillDescription is the PostgreSQL twin of the FileStore edit.
 func (s *PgStore) UpdateLibrarySkillDescription(ctx context.Context, skillID, description string) (LibrarySkill, error) {
+	return s.updateLibrarySkillDescriptionCAS(ctx, skillID, description, nil)
+}
+
+func (s *PgStore) updateLibrarySkillDescriptionCAS(ctx context.Context, skillID, description string, expectedUpdatedAt *time.Time) (LibrarySkill, error) {
 	if isBuiltInLibrarySkillID(skillID) {
 		return LibrarySkill{}, ErrLibraryBuiltInManaged
 	}
@@ -407,6 +411,20 @@ func (s *PgStore) UpdateLibrarySkillDescription(ctx context.Context, skillID, de
 		return LibrarySkill{}, err
 	}
 	defer tx.Rollback(ctx)
+	var currentUpdatedAt time.Time
+	var private bool
+	if err := tx.QueryRow(ctx, `SELECT updated_at,private FROM narthex_library_skills WHERE id=$1 FOR UPDATE`, skillID).Scan(&currentUpdatedAt, &private); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return LibrarySkill{}, ErrLibrarySkillNotFound
+		}
+		return LibrarySkill{}, err
+	}
+	if private {
+		return LibrarySkill{}, ErrLibraryMemberSkillAccess
+	}
+	if expectedUpdatedAt != nil && !currentUpdatedAt.UTC().Truncate(time.Microsecond).Equal(expectedUpdatedAt.UTC().Truncate(time.Microsecond)) {
+		return LibrarySkill{}, ErrLibrarySkillVersionConflict
+	}
 	tag, err := tx.Exec(ctx, `UPDATE narthex_library_skills SET description=$2,updated_at=$3 WHERE id=$1`, skillID, encrypted, time.Now().UTC())
 	if err != nil {
 		return LibrarySkill{}, err

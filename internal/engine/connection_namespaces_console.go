@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -30,9 +31,31 @@ type connectionNamespaceDTO struct {
 	// operator learns that they can manage a namespace through CanManage, not
 	// who else was granted access.
 	Managers            []string `json:"managers,omitempty"`
+	ActiveClientCount   int      `json:"activeClientCount,omitempty"`
 	CanManage           bool     `json:"canManage"`
 	CanManageMembership bool     `json:"canManageMembership"`
 	CanDelete           bool     `json:"canDelete"`
+}
+
+func (c *ConsoleAPI) activeClientCountsByNamespace(ctx context.Context) map[string]int {
+	store, ok := c.store.(MCPClientStore)
+	if !ok {
+		return nil
+	}
+	clients, err := store.MCPClients(ctx)
+	if err != nil {
+		return nil
+	}
+	counts := map[string]int{}
+	for _, client := range clients {
+		if client.Status != MCPClientStatusActive {
+			continue
+		}
+		for _, id := range client.ConnectionNamespaceIDs {
+			counts[id]++
+		}
+	}
+	return counts
 }
 
 func (c *ConsoleAPI) connectionNamespaceStore() (ConnectionNamespaceStore, bool) {
@@ -187,13 +210,16 @@ func (c *ConsoleAPI) loadOwnershipNamespaces(ctx context.Context, cache *namespa
 // with one lookup per distinct ownership namespace instead of one per
 // account — and none at all for an administrator.
 func (c *ConsoleAPI) readableAccounts(ctx context.Context, actor PlatformActor, accounts []Account) []Account {
+	return c.readableAccountsCached(ctx, actor, newNamespaceCache(), accounts)
+}
+
+func (c *ConsoleAPI) readableAccountsCached(ctx context.Context, actor PlatformActor, namespaces *namespaceCache, accounts []Account) []Account {
 	if connectionNamespaceAdministrator(actor) {
 		return accounts
 	}
 	if actor.Role != "operator" {
 		return []Account{}
 	}
-	namespaces := newNamespaceCache()
 	c.loadOwnershipNamespaces(ctx, namespaces, accounts)
 	out := make([]Account, 0, len(accounts))
 	for _, a := range accounts {
@@ -234,7 +260,7 @@ func (c *ConsoleAPI) canReadAccount(ctx context.Context, actor PlatformActor, a 
 	return c.canManageAccount(ctx, actor, a)
 }
 
-func (c *ConsoleAPI) toConnectionNamespaceDTO(actor PlatformActor, ns ConnectionNamespace) connectionNamespaceDTO {
+func (c *ConsoleAPI) toConnectionNamespaceDTO(actor PlatformActor, ns ConnectionNamespace, activeClientCount ...int) connectionNamespaceDTO {
 	dto := connectionNamespaceDTO{
 		ID:    ns.ID,
 		Scope: "shared", OwnerSubject: ns.OwnerSubject,
@@ -244,6 +270,9 @@ func (c *ConsoleAPI) toConnectionNamespaceDTO(actor PlatformActor, ns Connection
 		CanManage:           c.canManageConnectionNamespace(actor, ns),
 		CanManageMembership: c.canManageConnectionNamespaceMembership(actor),
 		CanDelete:           c.canDeleteConnectionNamespace(actor, ns),
+	}
+	if len(activeClientCount) > 0 && activeClientCount[0] > 0 {
+		dto.ActiveClientCount = activeClientCount[0]
 	}
 	if ns.OwnerSubject != "" {
 		dto.Scope = "personal"
@@ -404,14 +433,36 @@ func (c *ConsoleAPI) managedApprovalRecord(w http.ResponseWriter, r *http.Reques
 
 func connectionNamespaceError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, ErrConnectionNamespaceInvalid):
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"code":  controlCodeValidationFailed,
+			"error": "connection namespace label must be 1 to 80 characters with at least one letter or number and no control characters",
+		})
 	case errors.Is(err, ErrConnectionNamespaceNotFound):
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "connection namespace not found"})
+		writeJSON(w, http.StatusNotFound, map[string]string{
+			"code":  controlCodeNotFound,
+			"error": "connection namespace not found",
+		})
 	case errors.Is(err, ErrConnectionNamespaceRevision):
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "connection namespace changed; refresh and try again"})
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"code":  controlCodeRevisionMismatch,
+			"error": "connection namespace changed; refresh and try again",
+		})
 	case errors.Is(err, ErrConnectionNamespaceExists):
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "a connection namespace with that identifier already exists"})
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"code":  controlCodeAlreadyExists,
+			"error": "a connection namespace with that identifier already exists",
+		})
+	case errors.Is(err, ErrConnectionNamespaceInUseByClients):
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"code":  "namespace_has_clients",
+			"error": "remove this group from active agents or MCP clients before deleting it",
+		})
 	case errors.Is(err, ErrConnectionNamespaceInUse):
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "move or delete its connections before deleting this namespace"})
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"code":  "namespace_has_connections",
+			"error": "move or delete its connections before deleting this namespace",
+		})
 	default:
 		// Store/provider errors may contain database or infrastructure detail;
 		// never turn them into a browser-visible management API response.
@@ -527,7 +578,7 @@ func writeConnectionNamespaceResolutionError(w http.ResponseWriter, err error) {
 	case errors.Is(err, errConnectionNamespaceAccess):
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "connection namespace access is not permitted"})
 	case errors.Is(err, errConnectionNamespaceAmbiguous):
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "connection namespace label is ambiguous; select it by ID"})
+		writeJSON(w, http.StatusConflict, map[string]string{"code": "ambiguous_label", "error": "connection namespace label is ambiguous; select it by ID"})
 	case strings.Contains(err.Error(), "not supported"):
 		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "connection namespaces are not supported by this store"})
 	default:
@@ -551,10 +602,11 @@ func (c *ConsoleAPI) handleConnectionNamespaces(w http.ResponseWriter, r *http.R
 			connectionNamespaceError(w, err)
 			return
 		}
+		counts := c.activeClientCountsByNamespace(r.Context())
 		out := make([]connectionNamespaceDTO, 0, len(namespaces))
 		for _, ns := range namespaces {
 			if c.canReadConnectionNamespace(actor, ns) {
-				out = append(out, c.toConnectionNamespaceDTO(actor, ns))
+				out = append(out, c.toConnectionNamespaceDTO(actor, ns, counts[ns.ID]))
 			}
 		}
 		writeJSON(w, http.StatusOK, out)
@@ -573,7 +625,8 @@ func (c *ConsoleAPI) createConnectionNamespace(w http.ResponseWriter, r *http.Re
 		Managers []string `json:"managers"`
 		Scope    string   `json:"scope"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&request); err != nil {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err := dec.Decode(&request); err != nil || dec.Decode(&struct{}{}) != io.EOF {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}
@@ -595,9 +648,19 @@ func (c *ConsoleAPI) createConnectionNamespace(w http.ResponseWriter, r *http.Re
 		ownerSubject = actor.UserID
 		request.Slug = "personal-" + newEpoch()
 	}
-	label := strings.TrimSpace(request.Label)
-	if label == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "label is required"})
+	label, err := validateConnectionNamespaceLabel(request.Label)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"code":  controlCodeValidationFailed,
+			"error": "connection namespace label must be 1 to 80 characters with no control characters",
+		})
+		return
+	}
+	if !personal && normalizeConnectionNamespaceSlug(request.Slug) == "" && normalizeConnectionNamespaceSlug(label) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"code":  controlCodeValidationFailed,
+			"error": "connection namespace label must include at least one letter or number",
+		})
 		return
 	}
 	grants := make([]ConnectionNamespaceManagerGrant, 0, len(request.Managers))
@@ -641,7 +704,8 @@ func (c *ConsoleAPI) handleConnectionNamespaceByID(w http.ResponseWriter, r *htt
 	}
 	switch r.Method {
 	case http.MethodGet:
-		writeJSON(w, http.StatusOK, c.toConnectionNamespaceDTO(actor, ns))
+		counts := c.activeClientCountsByNamespace(r.Context())
+		writeJSON(w, http.StatusOK, c.toConnectionNamespaceDTO(actor, ns, counts[ns.ID]))
 	case http.MethodPatch:
 		c.updateConnectionNamespace(w, r, store, actor, ns)
 	case http.MethodDelete:
@@ -661,15 +725,21 @@ func (c *ConsoleAPI) updateConnectionNamespace(w http.ResponseWriter, r *http.Re
 		Label    string `json:"label"`
 		Revision int64  `json:"revision"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&request); err != nil {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err := dec.Decode(&request); err != nil || dec.Decode(&struct{}{}) != io.EOF {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}
-	if strings.TrimSpace(request.Label) == "" || request.Revision < 1 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "label and revision are required"})
+	label, err := validateConnectionNamespaceLabel(request.Label)
+	if err != nil || request.Revision < 1 {
+		msg := "label and revision are required"
+		if err != nil {
+			msg = "connection namespace label must be 1 to 80 characters with no control characters"
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": controlCodeValidationFailed, "error": msg})
 		return
 	}
-	current.Label = strings.TrimSpace(request.Label)
+	current.Label = label
 	updated, err := store.UpdateConnectionNamespace(r.Context(), current, ConnectionNamespacePrecondition{
 		ID: current.ID, Revision: request.Revision,
 	})
@@ -688,7 +758,8 @@ func (c *ConsoleAPI) deleteConnectionNamespace(w http.ResponseWriter, r *http.Re
 	var request struct {
 		Revision int64 `json:"revision"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&request); err != nil {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err := dec.Decode(&request); err != nil || dec.Decode(&struct{}{}) != io.EOF {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}
@@ -702,6 +773,11 @@ func (c *ConsoleAPI) deleteConnectionNamespace(w http.ResponseWriter, r *http.Re
 		connectionNamespaceError(w, err)
 		return
 	}
+	scope := "shared"
+	if current.OwnerSubject != "" {
+		scope = "personal"
+	}
+	w.Header().Set("X-Synaxis-Connection-Group-Scope", scope)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -729,13 +805,15 @@ func (c *ConsoleAPI) handleConnectionNamespaceManagers(w http.ResponseWriter, r 
 	}
 	switch r.Method {
 	case http.MethodGet:
-		writeJSON(w, http.StatusOK, c.toConnectionNamespaceDTO(actor, ns))
+		counts := c.activeClientCountsByNamespace(r.Context())
+		writeJSON(w, http.StatusOK, c.toConnectionNamespaceDTO(actor, ns, counts[ns.ID]))
 	case http.MethodPut:
 		var request struct {
 			Revision int64    `json:"revision"`
 			Managers []string `json:"managers"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&request); err != nil {
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+		if err := dec.Decode(&request); err != nil || dec.Decode(&struct{}{}) != io.EOF {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 			return
 		}
@@ -791,7 +869,8 @@ func (c *ConsoleAPI) handleConnectionNamespaceManagerBySubject(w http.ResponseWr
 	var request struct {
 		Revision int64 `json:"revision"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&request); err != nil {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err := dec.Decode(&request); err != nil || dec.Decode(&struct{}{}) != io.EOF {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}

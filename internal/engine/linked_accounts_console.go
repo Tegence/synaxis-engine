@@ -1,10 +1,12 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"time"
 )
 
 // Linked-account writes are distinct resources, not aliases of legacy token
@@ -113,6 +115,15 @@ func (c *ConsoleAPI) linkedAccountHandler(wire consoleWire, operation string) ht
 				fail(http.StatusBadGateway, controlCodeEngineUnavailable, "could not save linked account; refresh to check its state")
 			}
 			return
+		}
+		if c.browserSignIn != nil && ((operation == "account" && r.Method == http.MethodDelete) || (operation == "token" && r.Method == http.MethodDelete)) {
+			note := "linked account was disconnected"
+			if operation == "account" {
+				note = "linked account was removed"
+			}
+			revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+			defer cancel()
+			c.browserSignIn.revokeBrowserRuns(revokeCtx, actor.UserID, r.PathValue("accountId"), "", "", note)
 		}
 		if operation == "account" && r.Method == http.MethodDelete {
 			w.WriteHeader(http.StatusNoContent)

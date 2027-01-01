@@ -501,7 +501,7 @@ func TestControlV1MetaAdvertisesWorkloadClientsOnlyWhenTokensCanBeMinted(t *test
 		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &meta) != nil {
 			t.Fatalf("%s meta=%d body=%s", actor.role, response.Code, response.Body)
 		}
-		if got := strings.Join(meta.Capabilities, ","); got != "mcp-clients,profile-binding,activation-snapshot,run-correlations,library-artifacts,connection-evidence,mcp-client-connections,connection-grants,personal-workload-connections,subject-access,caller-delegated-connections,connection-account-model,connection-integrations,account-linking-token,account-linking-standalone,knowledge-index,library-private-skills,library-private-skill-sharing,library-chat-artifacts,workload-clients,linked-workload-clients" {
+		if got := strings.Join(meta.Capabilities, ","); got != "mcp-clients,profile-binding,activation-snapshot,run-correlations,library-artifacts,connection-evidence,mcp-client-connections,connection-grants,personal-workload-connections,subject-access,caller-delegated-connections,work-inspection-exclusions,connection-account-model,connection-integrations,account-linking-token,account-linking-standalone,knowledge-index,knowledge-lifecycle,library-private-skills,library-private-skill-sharing,library-chat-artifacts,workload-clients,linked-workload-clients,outside-write-approval,approval-required-egress" {
 			t.Fatalf("%s capabilities=%s", actor.role, got)
 		}
 	}

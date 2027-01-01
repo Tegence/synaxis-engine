@@ -11,12 +11,15 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"sort"
 	"sync/atomic"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+
+	"narthex/backend/internal/oauthas"
 )
 
 const (
@@ -64,6 +67,9 @@ type connectorServer struct {
 	// instructions from it, because the MCPServer (and its instructions)
 	// outlives a Library projection change. Nil for other endpoints.
 	bootstrap atomic.Pointer[mcpBootstrapFeatures]
+	// missing is the accounts a workload client's endpoint was built without,
+	// because their tools have not been listed. Set with its tools.
+	missing atomic.Pointer[[]Account]
 }
 
 // setTools publishes tools as the endpoint's complete tool set. Handler
@@ -218,9 +224,7 @@ func (g *Gateway) buildConnector(vc VirtualConnector) error {
 			if !allowSet[bare] {
 				continue
 			}
-			preset, presetErr := normalizedGovernancePreset(
-				account.ToolOverrides[bare].GovernancePreset,
-			)
+			preset, presetErr := account.toolGovernance(bare, destructiveTool(ct.tool, bare))
 			if approvalSet[bare] && (presetErr != nil || !preset.requiresApproval()) {
 				// require_approval: park the call for a human decision first.
 				// ct is a copy — the cached (main /mcp) handler stays unwrapped;
@@ -481,43 +485,320 @@ func (g *Gateway) pruneOrphanedAccounts(live map[string]bool) {
 	}
 }
 
-// UpsertConnector writes vc through the store, then (re)builds its live server.
-// A connector without an epoch gets one: preserved from the stored row on
-// update, freshly minted on create — so recreating a deleted slug invalidates
-// every access token issued for the previous incarnation (the AS bakes the
-// epoch into the token HMAC).
-func (g *Gateway) UpsertConnector(ctx context.Context, vc VirtualConnector) error {
+// CreateConnector atomically inserts a new virtual connector and builds its
+// live /mcp/{slug} server. Unlike UpsertConnector, an existing connector or
+// namespace with the same slug fails with ErrConnectorExists / ErrEndpointCollision.
+func (g *Gateway) CreateConnector(ctx context.Context, vc VirtualConnector) (VirtualConnector, error) {
+	g.endpointMu.Lock()
+	defer g.endpointMu.Unlock()
+	cs, ok := g.connectorStore()
+	if !ok {
+		return VirtualConnector{}, fmt.Errorf("store does not support connectors")
+	}
+	if reservedEndpointSlugs[vc.Slug] {
+		return VirtualConnector{}, fmt.Errorf("%w: %s", ErrEndpointCollision, vc.Slug)
+	}
+	if err := g.rejectPersonalEndpointAccounts(accountNamesInToolMap(vc.Tools)); err != nil {
+		return VirtualConnector{}, err
+	}
+	if err := g.rejectPersonalEndpointAccounts(accountNamesInToolMap(vc.Approval)); err != nil {
+		return VirtualConnector{}, err
+	}
+	if ns, ok := g.namespaceStore(); ok {
+		if _, found := ns.Namespace(ctx, vc.Slug); found {
+			return VirtualConnector{}, fmt.Errorf("%w: %s", ErrEndpointCollision, vc.Slug)
+		}
+	}
+	if vc.Epoch == "" {
+		vc.Epoch = newEndpointEpoch()
+	}
+	vc.Revision = 1
+	created, err := cs.CreateConnector(ctx, vc)
+	if err != nil {
+		return VirtualConnector{}, err
+	}
+	if err := g.buildConnector(created); err != nil {
+		return VirtualConnector{}, err
+	}
+	return created, nil
+}
+
+func endpointCleanupActor(ctx context.Context) string {
+	if platformActor, ok := PlatformActorFromContext(ctx); ok && platformActor.UserID != "" {
+		return "platform:" + platformActor.UserID
+	}
+	return "engine"
+}
+
+// cleanupEndpointLifecycle cancels parked approvals and (for connector rotate/delete)
+// revokes stale-epoch standing allowances after a durable endpoint write commits.
+// Failures are logged rather than surfaced because the durable write already
+// committed and runtime dispatch checks fail closed.
+func (g *Gateway) cleanupEndpointLifecycle(
+	ctx context.Context,
+	slug, kind, keepGeneration, cancelNote string,
+	matchApproval func(PendingCall) bool,
+) {
+	if slug == "" {
+		return
+	}
+	cleanupCtx, cancel := approvalWriteContext(ctx)
+	defer cancel()
+	actor := endpointCleanupActor(ctx)
+	if _, err := g.CancelEndpointApprovalsWhere(cleanupCtx, slug, actor, cancelNote, matchApproval); err != nil {
+		log.Printf("engine: cancel pending approvals for endpoint %q: %v", slug, err)
+	}
+	if kind == endpointKindConnector && matchApproval == nil {
+		if err := g.revokeConnectorAllowancesByEpoch(cleanupCtx, slug, keepGeneration); err != nil {
+			log.Printf("engine: revoke standing allowances for connector %q: %v", slug, err)
+		}
+	}
+	if kind == endpointKindNamespace && matchApproval == nil {
+		if err := g.revokeNamespaceAllowances(cleanupCtx, slug, keepGeneration, nil); err != nil {
+			log.Printf("engine: revoke standing allowances for endpoint bundle %q: %v", slug, err)
+		}
+	}
+	if matchApproval == nil {
+		if _, err := g.withdrawEndpointRetries(cleanupCtx, slug, "", nil); err != nil {
+			log.Printf("engine: withdraw retry approvals for endpoint %q: %v", slug, err)
+		}
+	}
+}
+
+func connectorAffectedRetryTools(existing, updated VirtualConnector) map[string][]string {
+	affected := make(map[string][]string)
+	accounts := make(map[string]struct{}, len(existing.Tools)+len(existing.Approval)+len(updated.Tools)+len(updated.Approval))
+	for acct := range existing.Tools {
+		accounts[acct] = struct{}{}
+	}
+	for acct := range existing.Approval {
+		accounts[acct] = struct{}{}
+	}
+	for acct := range updated.Tools {
+		accounts[acct] = struct{}{}
+	}
+	for acct := range updated.Approval {
+		accounts[acct] = struct{}{}
+	}
+	for acct := range accounts {
+		tools := make(map[string]struct{}, len(existing.Tools[acct])+len(existing.Approval[acct])+len(updated.Tools[acct])+len(updated.Approval[acct]))
+		for _, tool := range existing.Tools[acct] {
+			tools[tool] = struct{}{}
+		}
+		for _, tool := range existing.Approval[acct] {
+			tools[tool] = struct{}{}
+		}
+		for _, tool := range updated.Tools[acct] {
+			tools[tool] = struct{}{}
+		}
+		for _, tool := range updated.Approval[acct] {
+			tools[tool] = struct{}{}
+		}
+		for tool := range tools {
+			removed := slices.Contains(existing.Tools[acct], tool) && !slices.Contains(updated.Tools[acct], tool)
+			approvalChanged := slices.Contains(existing.Approval[acct], tool) != slices.Contains(updated.Approval[acct], tool)
+			if removed || approvalChanged {
+				affected[acct] = append(affected[acct], tool)
+			}
+		}
+	}
+	return affected
+}
+
+func connectorRemovedAnyTool(before, after map[string][]string) bool {
+	for account, tools := range before {
+		for _, tool := range tools {
+			if !slices.Contains(after[account], tool) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// UpdateConnector updates an existing virtual connector in place without ever
+// resurrecting a deleted slug. When precondition is non-nil, both generation
+// and revision must match the durable row.
+func (g *Gateway) UpdateConnector(ctx context.Context, vc VirtualConnector, precondition *ConnectorPrecondition) (VirtualConnector, error) {
+	g.endpointMu.Lock()
+	defer g.endpointMu.Unlock()
+	cs, ok := g.connectorStore()
+	if !ok {
+		return VirtualConnector{}, fmt.Errorf("store does not support connectors")
+	}
+	if err := g.rejectPersonalEndpointAccounts(accountNamesInToolMap(vc.Tools)); err != nil {
+		return VirtualConnector{}, err
+	}
+	if err := g.rejectPersonalEndpointAccounts(accountNamesInToolMap(vc.Approval)); err != nil {
+		return VirtualConnector{}, err
+	}
+	existing, found := cs.VirtualConnector(ctx, vc.Slug)
+	if !found {
+		return VirtualConnector{}, ErrConnectorNotFound
+	}
+	if precondition == nil {
+		precondition = &ConnectorPrecondition{Generation: existing.Epoch, Revision: connectorRevision(existing)}
+	}
+	if !connectorPreconditionMatches(existing, *precondition) {
+		if existing.Epoch != precondition.Generation {
+			return VirtualConnector{}, ErrEndpointGeneration
+		}
+		return VirtualConnector{}, ErrConnectorRevision
+	}
+	if sameVirtualConnector(existing, vc) {
+		return existing, nil
+	}
+	// Before the write: if a revoke fails, ask-first is not saved as on
+	// while an old "Always allow" still skips it.
+	if err := g.revokeConnectorAllowances(ctx, vc.Slug, func(account, tool string) bool {
+		return slices.Contains(existing.Approval[account], tool) != slices.Contains(vc.Approval[account], tool) ||
+			!slices.Contains(vc.Tools[account], tool)
+	}); err != nil {
+		return VirtualConnector{}, err
+	}
+	updated, err := cs.UpdateConnector(ctx, vc, precondition)
+	if err != nil {
+		return VirtualConnector{}, err
+	}
+	if err := g.buildConnector(updated); err != nil {
+		return VirtualConnector{}, err
+	}
+	if connectorRemovedAnyTool(existing.Tools, updated.Tools) {
+		g.cleanupEndpointLifecycle(ctx, updated.Slug, "", "", "endpoint tools changed", func(call PendingCall) bool {
+			return !slices.Contains(updated.Tools[call.Account], call.Tool)
+		})
+	}
+	if affectedRetries := connectorAffectedRetryTools(existing, updated); len(affectedRetries) > 0 {
+		cleanupCtx, cancelCleanup := approvalWriteContext(ctx)
+		for acct, tools := range affectedRetries {
+			if _, err := g.withdrawEndpointRetries(cleanupCtx, updated.Slug, acct, tools); err != nil {
+				log.Printf("engine: withdraw retry approvals for connector %q account %q: %v", updated.Slug, acct, err)
+			}
+		}
+		cancelCleanup()
+	}
+	return updated, nil
+}
+
+// ErrConnectorToolNotExposed is returned when a targeted policy change names a
+// tool the curated connector no longer exposes.
+var ErrConnectorToolNotExposed = errors.New("tool is no longer exposed by that connector")
+
+// RequireConnectorToolApproval enables ask-first approval for one tool on a
+// curated connector under endpointMu. It validates the connector precondition
+// and tool membership before revoking standing allowances so a stale revision
+// never drops active allowances or saves partial state.
+func (g *Gateway) RequireConnectorToolApproval(ctx context.Context, slug, account, tool string, precondition ConnectorPrecondition) (VirtualConnector, error) {
+	g.endpointMu.Lock()
+	defer g.endpointMu.Unlock()
+	cs, ok := g.connectorStore()
+	if !ok {
+		return VirtualConnector{}, fmt.Errorf("store does not support connectors")
+	}
+	existing, found := cs.VirtualConnector(ctx, slug)
+	if !found {
+		return VirtualConnector{}, ErrConnectorNotFound
+	}
+	if !connectorPreconditionMatches(existing, precondition) {
+		if existing.Epoch != precondition.Generation {
+			return VirtualConnector{}, ErrEndpointGeneration
+		}
+		return VirtualConnector{}, ErrConnectorRevision
+	}
+	if !toSet(existing.Tools[account])[tool] {
+		return VirtualConnector{}, ErrConnectorToolNotExposed
+	}
+	updated := existing
+	updated.Approval = make(map[string][]string, len(existing.Approval)+1)
+	for key, tools := range existing.Approval {
+		updated.Approval[key] = append([]string(nil), tools...)
+	}
+	updated.Approval[account] = appendUnique(updated.Approval[account], tool)
+	if err := g.rejectPersonalEndpointAccounts(accountNamesInToolMap(updated.Approval)); err != nil {
+		return VirtualConnector{}, err
+	}
+	if err := g.revokeConnectorAllowances(ctx, slug, func(a, t string) bool {
+		return a == account && t == tool
+	}); err != nil {
+		return VirtualConnector{}, err
+	}
+	saved, err := cs.UpdateConnector(ctx, updated, &precondition)
+	if err != nil {
+		return VirtualConnector{}, err
+	}
+	if err := g.buildConnector(saved); err != nil {
+		return VirtualConnector{}, err
+	}
+	cleanupCtx, cancelCleanup := approvalWriteContext(ctx)
+	if _, err := g.withdrawEndpointRetries(cleanupCtx, slug, account, []string{tool}); err != nil {
+		log.Printf("engine: withdraw retry approvals for connector %q account %q tool %q: %v", slug, account, tool, err)
+	}
+	cancelCleanup()
+	return saved, nil
+}
+
+// RotateConnectorTokens atomically mints a fresh token generation for an
+// existing virtual connector, rebuilds the live /mcp/{slug} server with the
+// new epoch, and revokes all OAuth refresh grants and auth codes bound to the
+// retiring epoch. Access tokens signed for the previous epoch fail immediately.
+func (g *Gateway) RotateConnectorTokens(ctx context.Context, slug string, precondition ConnectorPrecondition) (VirtualConnector, error) {
+	g.endpointMu.Lock()
+	defer g.endpointMu.Unlock()
+	cs, ok := g.connectorStore()
+	if !ok {
+		return VirtualConnector{}, fmt.Errorf("store does not support connectors")
+	}
+	updated, retiringEpoch, err := cs.RotateConnectorTokens(ctx, slug, precondition, newEndpointEpoch())
+	if err != nil {
+		return VirtualConnector{}, err
+	}
+	if retiringEpoch == "" {
+		g.revokeRetiredEpoch(slug, "")
+	}
+	if err := g.buildConnector(updated); err != nil {
+		return VirtualConnector{}, err
+	}
+	if retiringEpoch != "" {
+		g.revokeRetiredEpoch(slug, retiringEpoch)
+	}
+	g.cleanupEndpointLifecycle(ctx, slug, endpointKindConnector, updated.Epoch, "endpoint access tokens were rotated", nil)
+	return updated, nil
+}
+
+// DeleteConnectorWithPrecondition deletes a connector only if its current
+// generation and revision match precondition, then retires its live server and
+// OAuth grants.
+func (g *Gateway) DeleteConnectorWithPrecondition(ctx context.Context, slug string, precondition ConnectorPrecondition) error {
 	g.endpointMu.Lock()
 	defer g.endpointMu.Unlock()
 	cs, ok := g.connectorStore()
 	if !ok {
 		return fmt.Errorf("store does not support connectors")
 	}
-	if reservedEndpointSlugs[vc.Slug] {
-		return fmt.Errorf("%w: %s", ErrEndpointCollision, vc.Slug)
-	}
-	if err := g.rejectPersonalEndpointAccounts(accountNamesInToolMap(vc.Tools)); err != nil {
+	retiringEpoch, err := cs.DeleteConnectorChecked(ctx, slug, precondition)
+	if err != nil {
 		return err
 	}
-	if err := g.rejectPersonalEndpointAccounts(accountNamesInToolMap(vc.Approval)); err != nil {
+	g.retireEndpoint(slug, endpointKindConnector, retiringEpoch)
+	g.cleanupEndpointLifecycle(ctx, slug, endpointKindConnector, "", "endpoint was deleted", nil)
+	return nil
+}
+
+// UpsertConnector creates vc, or updates the row just read under its
+// generation and revision. It never writes a token generation read earlier, so
+// a concurrent rotation cannot be undone.
+func (g *Gateway) UpsertConnector(ctx context.Context, vc VirtualConnector) error {
+	cs, ok := g.connectorStore()
+	if !ok {
+		return fmt.Errorf("store does not support connectors")
+	}
+	existing, found := cs.VirtualConnector(ctx, vc.Slug)
+	if !found {
+		_, err := g.CreateConnector(ctx, vc)
 		return err
 	}
-	if ns, ok := g.namespaceStore(); ok {
-		if _, found := ns.Namespace(ctx, vc.Slug); found {
-			return fmt.Errorf("%w: %s", ErrEndpointCollision, vc.Slug)
-		}
-	}
-	if vc.Epoch == "" {
-		if existing, found := cs.VirtualConnector(ctx, vc.Slug); found {
-			vc.Epoch = existing.Epoch
-		} else {
-			vc.Epoch = newEpoch()
-		}
-	}
-	if err := cs.UpsertConnector(ctx, vc); err != nil {
-		return err
-	}
-	return g.buildConnector(vc)
+	_, err := g.UpdateConnector(ctx, vc, &ConnectorPrecondition{Generation: existing.Epoch, Revision: connectorRevision(existing)})
+	return err
 }
 
 func (g *Gateway) rejectPersonalEndpointAccounts(accounts []string) error {
@@ -553,6 +834,23 @@ func (g *Gateway) MoveAccountToConnectionNamespace(ctx context.Context, account,
 	if err != nil {
 		return Account{}, err
 	}
+	cleanupCtx, cancelCleanup := approvalWriteContext(ctx)
+	g.wakeCancelledAccountApprovals(cleanupCtx, updated.Name)
+	ownershipChanged := updated.ConnectionNamespaceID != before.ConnectionNamespaceID ||
+		updated.ConnectionScope != before.ConnectionScope ||
+		updated.OwnerSubject != before.OwnerSubject
+	if ownershipChanged {
+		revokeAll := updated.IsPersonal() || updated.ConnectionScope != before.ConnectionScope || updated.OwnerSubject != before.OwnerSubject
+		if err := g.revokeAccountAllowances(cleanupCtx, updated.Name, func(a ApprovalAllowance) bool {
+			return revokeAll || a.ConnectionNamespaceID != updated.ConnectionNamespaceID
+		}); err != nil {
+			log.Printf("engine: revoke standing allowances after moving account %q: %v", updated.Name, err)
+		}
+		if _, err := g.withdrawAccountRetries(cleanupCtx, updated.Name, nil); err != nil {
+			log.Printf("engine: withdraw retry approvals after moving account %q: %v", updated.Name, err)
+		}
+	}
+	cancelCleanup()
 	if updated.IsPersonal() {
 		// Remove root visibility before the potentially slow re-aggregation below.
 		// The previous cached closures are revision-bound and already fail closed,
@@ -592,6 +890,7 @@ func (g *Gateway) DeleteConnector(ctx context.Context, slug string) error {
 		return err
 	}
 	g.retireEndpoint(slug, endpointKindConnector, connector.Epoch)
+	g.cleanupEndpointLifecycle(ctx, slug, endpointKindConnector, "", "endpoint was deleted", nil)
 	return nil
 }
 
@@ -616,7 +915,7 @@ func (g *Gateway) CreateNamespace(ctx context.Context, ns Namespace) (Namespace,
 		}
 	}
 	if ns.Epoch == "" {
-		ns.Epoch = newEpoch()
+		ns.Epoch = newEndpointEpoch()
 	}
 	if ns.Revision < 1 {
 		ns.Revision = 1
@@ -644,6 +943,7 @@ func (g *Gateway) UpdateNamespace(ctx context.Context, update Namespace, precond
 	if err := g.rejectPersonalEndpointAccounts(normalizedNamespaceAccounts(update.Accounts)); err != nil {
 		return Namespace{}, err
 	}
+	existing, _ := store.Namespace(ctx, update.Slug)
 	ns, err := store.UpdateNamespace(ctx, update, precondition)
 	if err != nil {
 		return Namespace{}, err
@@ -651,6 +951,23 @@ func (g *Gateway) UpdateNamespace(ctx context.Context, update Namespace, precond
 	if err := g.buildNamespace(ns); err != nil {
 		return Namespace{}, err
 	}
+	g.cleanupEndpointLifecycle(ctx, ns.Slug, "", "", "connection was removed from endpoint bundle", func(call PendingCall) bool {
+		return !slices.Contains(ns.Accounts, call.Account)
+	})
+	cleanupCtx, cancelCleanup := approvalWriteContext(ctx)
+	if err := g.revokeNamespaceAllowances(cleanupCtx, ns.Slug, "", func(acct string) bool {
+		return !slices.Contains(ns.Accounts, acct)
+	}); err != nil {
+		log.Printf("engine: revoke standing allowances for endpoint bundle %q: %v", ns.Slug, err)
+	}
+	for _, acct := range existing.Accounts {
+		if !slices.Contains(ns.Accounts, acct) {
+			if _, err := g.withdrawEndpointRetries(cleanupCtx, ns.Slug, acct, nil); err != nil {
+				log.Printf("engine: withdraw retry approvals for endpoint bundle %q account %q: %v", ns.Slug, acct, err)
+			}
+		}
+	}
+	cancelCleanup()
 	return ns, nil
 }
 
@@ -688,7 +1005,50 @@ func (g *Gateway) RemoveNamespaceAccount(ctx context.Context, slug, account stri
 	if err := g.buildNamespace(ns); err != nil {
 		return Namespace{}, err
 	}
+	g.cleanupEndpointLifecycle(ctx, slug, "", "", "connection was removed from endpoint bundle", func(call PendingCall) bool {
+		return call.Account == account && !slices.Contains(ns.Accounts, call.Account)
+	})
+	cleanupCtx, cancelCleanup := approvalWriteContext(ctx)
+	if err := g.revokeNamespaceAllowances(cleanupCtx, slug, "", func(acct string) bool {
+		return acct == account && !slices.Contains(ns.Accounts, acct)
+	}); err != nil {
+		log.Printf("engine: revoke standing allowances for endpoint bundle %q: %v", slug, err)
+	}
+	if !slices.Contains(ns.Accounts, account) {
+		if _, err := g.withdrawEndpointRetries(cleanupCtx, slug, account, nil); err != nil {
+			log.Printf("engine: withdraw retry approvals for endpoint bundle %q account %q: %v", slug, account, err)
+		}
+	}
+	cancelCleanup()
 	return ns, nil
+}
+
+// RotateNamespaceTokens atomically mints a fresh token generation for an
+// existing endpoint bundle, rebuilds its live /mcp/{slug} server with the new
+// epoch, and revokes every OAuth refresh grant and auth code for the retiring
+// generation without removing member accounts or changing the bundle URL.
+func (g *Gateway) RotateNamespaceTokens(ctx context.Context, slug string, precondition NamespacePrecondition) (Namespace, error) {
+	g.endpointMu.Lock()
+	defer g.endpointMu.Unlock()
+	store, ok := g.namespaceStore()
+	if !ok {
+		return Namespace{}, fmt.Errorf("store does not support namespaces")
+	}
+	updated, retiringEpoch, err := store.RotateNamespaceTokens(ctx, slug, precondition, newEndpointEpoch())
+	if err != nil {
+		return Namespace{}, err
+	}
+	if retiringEpoch == "" {
+		g.revokeRetiredEpoch(slug, "")
+	}
+	if err := g.buildNamespace(updated); err != nil {
+		return Namespace{}, err
+	}
+	if retiringEpoch != "" {
+		g.revokeRetiredEpoch(slug, retiringEpoch)
+	}
+	g.cleanupEndpointLifecycle(ctx, slug, endpointKindNamespace, updated.Epoch, "endpoint bundle access tokens were rotated", nil)
+	return updated, nil
 }
 
 // DeleteNamespace revokes only the endpoint bundle. Member accounts and
@@ -705,7 +1065,20 @@ func (g *Gateway) DeleteNamespace(ctx context.Context, slug string, precondition
 		return err
 	}
 	g.retireEndpoint(slug, endpointKindNamespace, precondition.Generation)
+	g.cleanupEndpointLifecycle(ctx, slug, endpointKindNamespace, "", "endpoint bundle was deleted", nil)
 	return nil
+}
+
+func (g *Gateway) revokeRetiredEpoch(slug, retiringEpoch string) {
+	g.mu.Lock()
+	revoke := g.revokeResource
+	revokeEpoch := g.revokeResourceEpoch
+	g.mu.Unlock()
+	if revokeEpoch != nil {
+		revokeEpoch("/mcp/"+slug, retiringEpoch)
+	} else if revoke != nil {
+		revoke("/mcp/" + slug)
+	}
 }
 
 // retireEndpoint removes and revokes only the endpoint incarnation whose
@@ -762,7 +1135,11 @@ func (g *Gateway) ConnectorEpoch(slug string) (string, bool) {
 	return cs.epoch, true
 }
 
-// newEpoch mints a random connector token generation.
+// newEndpointEpoch mints the token generation of a connector or endpoint
+// bundle (see oauthas.FencedEpochPrefix).
+func newEndpointEpoch() string { return oauthas.FencedEpochPrefix + newEpoch() }
+
+// newEpoch mints a random token generation.
 func newEpoch() string {
 	b := make([]byte, 16)
 	_, _ = rand.Read(b)

@@ -446,3 +446,352 @@ func TestPgLibraryMemoryCrossedSupersessionDoesNotDeadlockOrCycle(t *testing.T) 
 		t.Fatalf("crossed supersession left a cycle: A=%+v B=%+v", loadedA, loadedB)
 	}
 }
+
+func TestPgLibraryMemoryReplacementIsAtomicAndOverlapsMatchFileStore(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set TEST_DATABASE_URL to run the Postgres Library memory integration test")
+	}
+	ctx := context.Background()
+	store, err := NewPgStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("NewPgStore: %v", err)
+	}
+	t.Cleanup(store.Close)
+	suffix := newPgFixtureSuffix()
+	clients := make([]MCPClient, 2)
+	for index := range clients {
+		client, err := store.CreateMCPClient(ctx, MCPClient{Name: "PG replace " + suffix + string(rune('a'+index)), Subject: "usr_pg_replace_" + suffix + string(rune('a'+index)), CreatedBy: "owner"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		clients[index] = client
+	}
+	t.Cleanup(func() {
+		for _, client := range clients {
+			_, _ = store.pool.Exec(context.Background(), `DELETE FROM narthex_library_memories WHERE agent_surface_id=$1`, client.ID)
+			_, _ = store.pool.Exec(context.Background(), `DELETE FROM narthex_mcp_clients WHERE id=$1`, client.ID)
+		}
+	})
+	checkLibraryMemoryReplacement(t, store, clients[0], clients[1])
+
+	// Two approvals racing to replace the same memory: exactly one wins, and
+	// the loser reports a conflict and stays waiting.
+	old, oldVersion := createActiveMemoryForTest(t, store, clients[0], LibraryMemoryKindFact, "Racing statement", time.Time{})
+	results := make(chan error, 2)
+	start := make(chan struct{})
+	for _, content := range []string{"Racer one", "Racer two"} {
+		memory, version := createProposedMemoryForTest(t, store, clients[0], content)
+		go func() {
+			<-start
+			_, err := store.ReviewLibraryMemory(ctx, memory.ID, replacementReviewForTest(version, old, oldVersion))
+			results <- err
+		}()
+	}
+	close(start)
+	first, second := <-results, <-results
+	if (first == nil) == (second == nil) {
+		t.Fatalf("racing replacements = %v / %v, want exactly one success", first, second)
+	}
+	for _, err := range []error{first, second} {
+		if err != nil && !errors.Is(err, ErrLibraryMemoryVersionConflict) && !errors.Is(err, ErrLibraryMemoryReplacedChanged) {
+			t.Fatalf("losing replacement error = %v, want a conflict", err)
+		}
+	}
+}
+
+func TestPgLibraryConsoleMemoryFilterReviewCountAndClearFreshness(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set TEST_DATABASE_URL to run the Postgres Library memory integration test")
+	}
+	ctx := context.Background()
+	store, err := NewPgStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("NewPgStore: %v", err)
+	}
+	t.Cleanup(store.Close)
+	suffix := newPgFixtureSuffix()
+	client, err := store.CreateMCPClient(ctx, MCPClient{Name: "PG filtered memory " + suffix, Subject: "usr_pg_filtered_" + suffix, CreatedBy: "owner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = store.pool.Exec(context.Background(), `DELETE FROM narthex_library_memories WHERE agent_surface_id=$1`, client.ID)
+		_, _ = store.pool.Exec(context.Background(), `DELETE FROM narthex_mcp_clients WHERE id=$1`, client.ID)
+	})
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	pastReview := now.Add(-10 * time.Minute)
+	futureExpiry := now.Add(24 * time.Hour)
+
+	dueMem, dueVer, err := store.CreateLibraryMemoryWithInitialVersion(ctx, LibraryMemory{
+		Kind: LibraryMemoryKindFact, State: LibraryMemoryStateProposed, Trust: LibraryMemoryTrustHumanConfirmed,
+		AgentSurfaceID: client.ID, CreatedBy: "owner", CreatedAt: now.Add(-30 * time.Minute),
+	}, LibraryMemoryVersion{Content: "PG review due", CreatedBy: "owner", CreatedAt: now.Add(-30 * time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReviewLibraryMemory(ctx, dueMem.ID, LibraryMemoryReview{
+		MemoryVersionID: dueVer.ID, State: LibraryMemoryStateActive, Trust: LibraryMemoryTrustWorkspaceApproved,
+		ReviewAfter: &pastReview, ExpiresAt: &futureExpiry, ReviewedBy: "owner", ReviewedAt: now.Add(-20 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reviewPage, err := store.LibraryConsoleFilteredMemoryPage(ctx, LibraryConsolePageCursor{}, 10, LibraryMemoryFilterReview, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundDue := false
+	for _, item := range reviewPage.Memories {
+		if item.ID == dueMem.ID {
+			foundDue = true
+		}
+	}
+	if !foundDue || reviewPage.ReviewCount < 1 {
+		t.Fatalf("PG filter=review missing due memory: page=%+v", reviewPage)
+	}
+
+	cleared, err := store.ReviewLibraryMemory(ctx, dueMem.ID, LibraryMemoryReview{
+		MemoryVersionID: dueVer.ID, State: LibraryMemoryStateActive, Trust: LibraryMemoryTrustWorkspaceApproved,
+		ClearReviewAfter: true, ClearExpiresAt: true, RequireFutureActivation: true, ReviewedBy: "owner", ReviewedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cleared.ReviewAfter.IsZero() || !cleared.ExpiresAt.IsZero() {
+		t.Fatalf("PG clear freshness did not clear timestamps: %+v", cleared)
+	}
+	afterPage, err := store.LibraryConsoleFilteredMemoryPage(ctx, LibraryConsolePageCursor{}, 10, LibraryMemoryFilterReview, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range afterPage.Memories {
+		if item.ID == dueMem.ID {
+			t.Fatalf("PG cleared memory remained in review filter: %+v", item)
+		}
+	}
+}
+
+func TestPgLibraryMemoryStaleReviewAndUnreadableRow(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set TEST_DATABASE_URL to run the Postgres Library memory integration test")
+	}
+	ctx := context.Background()
+	store, err := NewPgStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("NewPgStore: %v", err)
+	}
+	t.Cleanup(store.Close)
+	suffix := newPgFixtureSuffix()
+	client, err := store.CreateMCPClient(ctx, MCPClient{Name: "PG stale review " + suffix, Subject: "usr_pg_stale_" + suffix, CreatedBy: "owner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = store.pool.Exec(context.Background(), `DELETE FROM narthex_library_memories WHERE agent_surface_id=$1`, client.ID)
+		_, _ = store.pool.Exec(context.Background(), `DELETE FROM narthex_mcp_clients WHERE id=$1`, client.ID)
+	})
+	checkLibraryMemoryStaleReview(t, store, client.ID)
+
+	// One row that cannot be decrypted must not hide the rest of the page.
+	broken, _, err := store.CreateLibraryMemoryWithInitialVersion(ctx, LibraryMemory{
+		Kind: LibraryMemoryKindFact, State: LibraryMemoryStateProposed, Trust: LibraryMemoryTrustHumanConfirmed,
+		AgentSurfaceID: client.ID, CreatedBy: "owner",
+	}, LibraryMemoryVersion{Content: "Unreadable.", CreatedBy: "owner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.pool.Exec(ctx, `UPDATE narthex_library_memory_versions SET content=$2 WHERE memory_id=$1`, broken.ID, encPrefix+"broken"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.pool.Exec(ctx, `UPDATE narthex_library_memories SET created_by=$2 WHERE id=$1`, broken.ID, encPrefix+"broken"); err != nil {
+		t.Fatal(err)
+	}
+	page, err := store.LibraryConsoleMemoryPage(ctx, LibraryConsolePageCursor{}, 100)
+	if err != nil {
+		t.Fatalf("page with an unreadable row: %v", err)
+	}
+	seen := false
+	for _, item := range page.Memories {
+		if item.ID == broken.ID {
+			seen = item.Preview == ""
+		}
+	}
+	if !seen {
+		t.Fatalf("unreadable memory missing or shown with text: %+v", page.Memories)
+	}
+}
+
+func TestPgLibraryMemoryLifecycleHardeningAndCAS(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set TEST_DATABASE_URL to run the Postgres Library memory integration test")
+	}
+	ctx := context.Background()
+	store, err := NewPgStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("NewPgStore: %v", err)
+	}
+	t.Cleanup(store.Close)
+	store.SetCipher(testCipher(t, 47))
+	suffix := newPgFixtureSuffix()
+	owner, err := store.CreateMCPClient(ctx, MCPClient{Name: "PG owner " + suffix, Subject: "usr_pg_lc_owner_" + suffix, CreatedBy: "owner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recipient, err := store.CreateMCPClient(ctx, MCPClient{Name: "PG recipient " + suffix, Subject: "usr_pg_lc_rec_" + suffix, CreatedBy: "owner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = store.pool.Exec(context.Background(), `DELETE FROM narthex_library_memories WHERE agent_surface_id IN ($1,$2)`, owner.ID, recipient.ID)
+		_, _ = store.pool.Exec(context.Background(), `DELETE FROM narthex_mcp_clients WHERE id IN ($1,$2)`, owner.ID, recipient.ID)
+	})
+
+	mem, ver := createActiveMemoryForTest(t, store, owner, LibraryMemoryKindDecision, "PG lifecycle rule.", time.Time{})
+	grant, err := store.CreateLibraryMemoryGrant(ctx, LibraryMemoryGrant{
+		MemoryID: mem.ID, MemoryVersionID: ver.ID, MemoryVersionDigest: ver.Digest,
+		AgentSurfaceID: recipient.ID, CreatedBy: "owner",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReviewLibraryMemory(ctx, mem.ID, LibraryMemoryReview{
+		MemoryVersionID: ver.ID, State: LibraryMemoryStateDisputed, Trust: LibraryMemoryTrustHumanConfirmed,
+		ReviewedBy: "pg_reviewer_" + suffix, ReviewedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	grants, err := store.LibraryMemoryGrants(ctx, mem.ID)
+	if err != nil || len(grants) != 1 || grants[0].RevokedAt.IsZero() {
+		t.Fatalf("PG disputed review did not revoke grant: grants=%+v err=%v", grants, err)
+	}
+	var rawRevokedBy string
+	if err := store.pool.QueryRow(ctx, `SELECT revoked_by FROM narthex_library_memory_grants WHERE id=$1`, grant.ID).Scan(&rawRevokedBy); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(rawRevokedBy, "pg_reviewer_") {
+		t.Fatalf("PG revoked_by stored in plaintext: %q", rawRevokedBy)
+	}
+
+	// CAS version creation and forget + revoke transition idempotency.
+	mem2, ver2 := createActiveMemoryForTest(t, store, owner, LibraryMemoryKindFact, "PG CAS rule.", time.Time{})
+	grant2, err := store.CreateLibraryMemoryGrant(ctx, LibraryMemoryGrant{
+		MemoryID: mem2.ID, MemoryVersionID: ver2.ID, MemoryVersionDigest: ver2.Digest,
+		AgentSurfaceID: recipient.ID, CreatedBy: "owner",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, changed, err := store.revokeLibraryMemoryGrantTransition(ctx, mem2.ID, grant2.ID, "owner", time.Now().UTC()); err != nil || !changed {
+		t.Fatalf("first PG grant revoke changed=%v err=%v", changed, err)
+	}
+	if _, changed, err := store.revokeLibraryMemoryGrantTransition(ctx, mem2.ID, grant2.ID, "owner", time.Now().UTC()); err != nil || changed {
+		t.Fatalf("retry PG grant revoke changed=%v err=%v", changed, err)
+	}
+	if _, _, err := store.createLibraryMemoryVersionCAS(ctx, mem2.ID, LibraryMemoryVersion{Content: "stale"}, "owner", LibraryMemoryPrecondition{ExpectedVersionID: "memv_stale"}); !errors.Is(err, ErrLibraryMemoryVersionConflict) {
+		t.Fatalf("stale PG version CAS err=%v, want conflict", err)
+	}
+	if _, err := store.forgetLibraryMemoryCAS(ctx, mem2.ID, LibraryMemoryPrecondition{ExpectedVersionID: "memv_stale"}); !errors.Is(err, ErrLibraryMemoryVersionConflict) {
+		t.Fatalf("stale PG forget CAS err=%v, want conflict", err)
+	}
+
+	// Revoking recipient client revokes active grants targeting it.
+	mem3, ver3 := createActiveMemoryForTest(t, store, owner, LibraryMemoryKindFact, "PG client revoke rule.", time.Time{})
+	grant3, err := store.CreateLibraryMemoryGrant(ctx, LibraryMemoryGrant{
+		MemoryID: mem3.ID, MemoryVersionID: ver3.ID, MemoryVersionDigest: ver3.Digest,
+		AgentSurfaceID: recipient.ID, CreatedBy: "owner",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RevokeMCPClient(ctx, recipient.ID, "pg_admin_"+suffix, MCPClientPrecondition{ID: recipient.ID, Revision: recipient.Revision}); err != nil {
+		t.Fatal(err)
+	}
+	g3List, err := store.LibraryMemoryGrants(ctx, mem3.ID)
+	if err != nil || len(g3List) != 1 || g3List[0].ID != grant3.ID || g3List[0].RevokedAt.IsZero() {
+		t.Fatalf("PG client revoke left live grant: %+v err=%v", g3List, err)
+	}
+	deleted, err := store.forgetLibraryMemoryCAS(ctx, mem2.ID, LibraryMemoryPrecondition{ExpectedVersionID: ver2.ID})
+	if err != nil || deleted.Kind != LibraryMemoryKindFact || deleted.AgentSurfaceID != owner.ID {
+		t.Fatalf("matching PG forget = (%+v, %v)", deleted, err)
+	}
+
+	// Correction clears elapsed expiresAt/reviewAfter while preserving future timestamps.
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	elapsedMem, _, err := store.CreateLibraryMemoryWithInitialVersion(ctx, LibraryMemory{
+		Kind: LibraryMemoryKindFact, State: LibraryMemoryStateProposed, Trust: LibraryMemoryTrustHumanConfirmed,
+		AgentSurfaceID: owner.ID, CreatedBy: "owner", ExpiresAt: now.Add(-10 * time.Minute), ReviewAfter: now.Add(-20 * time.Minute),
+	}, LibraryMemoryVersion{Content: "PG elapsed rule.", CreatedBy: "owner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	correctedElapsed, _, err := store.createLibraryMemoryVersionCAS(ctx, elapsedMem.ID, LibraryMemoryVersion{Content: "PG corrected elapsed."}, "owner", LibraryMemoryPrecondition{})
+	if err != nil || !correctedElapsed.ExpiresAt.IsZero() || !correctedElapsed.ReviewAfter.IsZero() {
+		t.Fatalf("PG correction did not clear elapsed timestamps: mem=%+v err=%v", correctedElapsed, err)
+	}
+	futureExpiry := now.Add(48 * time.Hour)
+	futureReview := now.Add(24 * time.Hour)
+	futureMem, _, err := store.CreateLibraryMemoryWithInitialVersion(ctx, LibraryMemory{
+		Kind: LibraryMemoryKindFact, State: LibraryMemoryStateProposed, Trust: LibraryMemoryTrustHumanConfirmed,
+		AgentSurfaceID: owner.ID, CreatedBy: "owner", ExpiresAt: futureExpiry, ReviewAfter: futureReview,
+	}, LibraryMemoryVersion{Content: "PG future rule.", CreatedBy: "owner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	correctedFuture, _, err := store.createLibraryMemoryVersionCAS(ctx, futureMem.ID, LibraryMemoryVersion{Content: "PG corrected future."}, "owner", LibraryMemoryPrecondition{})
+	if err != nil || !correctedFuture.ExpiresAt.Equal(futureExpiry) || !correctedFuture.ReviewAfter.Equal(futureReview) {
+		t.Fatalf("PG correction altered future timestamps: mem=%+v err=%v", correctedFuture, err)
+	}
+
+	// Revoking owning client revokes shares on its memories and blocks recall/read/grants/activation.
+	newRecipient, err := store.CreateMCPClient(ctx, MCPClient{Name: "PG new recipient " + suffix, Subject: "usr_pg_lc_nrec_" + suffix, CreatedBy: "owner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = store.pool.Exec(context.Background(), `DELETE FROM narthex_mcp_clients WHERE id=$1`, newRecipient.ID)
+	})
+	ownedMem, ownedVer := createActiveMemoryForTest(t, store, owner, LibraryMemoryKindDecision, "PG owner share rule.", time.Time{})
+	ownedGrant, err := store.CreateLibraryMemoryGrant(ctx, LibraryMemoryGrant{
+		MemoryID: ownedMem.ID, MemoryVersionID: ownedVer.ID, MemoryVersionDigest: ownedVer.Digest,
+		AgentSurfaceID: newRecipient.ID, CreatedBy: "owner",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownedProposed, ownedProposedVer, err := store.CreateLibraryMemoryWithInitialVersion(ctx, LibraryMemory{
+		Kind: LibraryMemoryKindFact, State: LibraryMemoryStateProposed, Trust: LibraryMemoryTrustHumanConfirmed,
+		AgentSurfaceID: owner.ID, CreatedBy: "owner",
+	}, LibraryMemoryVersion{Content: "PG pending owner proposal.", CreatedBy: "owner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RevokeMCPClient(ctx, owner.ID, "pg_owner_rev_"+suffix, MCPClientPrecondition{ID: owner.ID, Revision: owner.Revision}); err != nil {
+		t.Fatal(err)
+	}
+	ownedGrants, err := store.LibraryMemoryGrants(ctx, ownedMem.ID)
+	if err != nil || len(ownedGrants) != 1 || ownedGrants[0].ID != ownedGrant.ID || ownedGrants[0].RevokedAt.IsZero() {
+		t.Fatalf("PG owner revoke left live grant: %+v err=%v", ownedGrants, err)
+	}
+	if recalled, err := store.LibraryMemoryRecallSelections(ctx, newRecipient, time.Now().UTC()); err != nil || len(recalled) != 0 {
+		t.Fatalf("PG recipient recalled revoked owner's memory: %+v err=%v", recalled, err)
+	}
+	if sel, found, err := store.LibraryMemoryReadSelection(ctx, newRecipient, ownedMem.ID, ownedVer.ID, time.Now().UTC()); err != nil || found {
+		t.Fatalf("PG recipient read revoked owner's memory: sel=%+v found=%t err=%v", sel, found, err)
+	}
+	if _, err := store.CreateLibraryMemoryGrant(ctx, LibraryMemoryGrant{
+		MemoryID: ownedMem.ID, MemoryVersionID: ownedVer.ID, MemoryVersionDigest: ownedVer.Digest,
+		AgentSurfaceID: newRecipient.ID, CreatedBy: "owner",
+	}); !errors.Is(err, ErrMCPClientRevoked) {
+		t.Fatalf("PG grant on revoked owner err=%v, want ErrMCPClientRevoked", err)
+	}
+	if _, err := store.ReviewLibraryMemory(ctx, ownedProposed.ID, LibraryMemoryReview{
+		MemoryVersionID: ownedProposedVer.ID, State: LibraryMemoryStateActive, Trust: LibraryMemoryTrustWorkspaceApproved,
+		ReviewedBy: "pg_owner_rev_" + suffix, ReviewedAt: time.Now().UTC(),
+	}); !errors.Is(err, ErrMCPClientRevoked) {
+		t.Fatalf("PG activate revoked owner err=%v, want ErrMCPClientRevoked", err)
+	}
+}

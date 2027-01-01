@@ -135,7 +135,16 @@ func (c *ConsoleAPI) browserRuntimeHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if in.Operation == "grant" || in.Operation == "revoke" {
+		previousMode := ""
+		if grant.ID != "" {
+			previousMode = grant.Mode
+			if grant.ClientID != client.ID || grant.ClientEpoch != client.Epoch || grant.CredentialRevision != selected.CredentialRevision {
+				previousMode = "stale"
+			}
+		}
 		mutation := LinkedAccountMutation{RevokeBrowserClient: client.ID, RevokeBrowserSubject: client.Subject}
+		excludeGrantID := ""
+		note := "browser access was revoked"
 		if in.Operation == "grant" {
 			g := BrowserAccountGrant{ID: "bgrant_" + newEpoch(), ClientID: client.ID, Subject: client.Subject, ClientEpoch: client.Epoch, CredentialRevision: selected.CredentialRevision, Mode: in.Mode, CreatedAt: time.Now().UTC()}
 			if service.runtimeProvider(*selected.Browser) == nil || !live || !validBrowserGrant(g) || !validBrowserProfile(*selected.Browser) || !linkedAccountBoundaryMatches(selected, parent) {
@@ -143,12 +152,17 @@ func (c *ConsoleAPI) browserRuntimeHandler(w http.ResponseWriter, r *http.Reques
 				return
 			}
 			mutation.BrowserGrant = &g
+			excludeGrantID = g.ID
+			note = "browser access permission changed"
 		}
 		if _, err = service.accounts.MutateLinkedAccount(r.Context(), selected.ConnectionID, selected.ID, in.Owner, in.Revision, accountPolicyPrecondition(parent), mutation); err != nil {
 			fail(409, controlCodeRevisionMismatch, "browser account changed; refresh before retrying")
 			return
 		}
-		writeJSON(w, 200, BrowserControlResult{Status: "ok"})
+		revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+		defer cancel()
+		service.revokeBrowserRuns(revokeCtx, in.Owner, selected.ID, client.ID, excludeGrantID, note)
+		writeJSON(w, 200, BrowserControlResult{Status: "ok", PreviousMode: previousMode})
 		return
 	}
 	if in.Operation != "execute" || !live || !browserGrantLive(selected, grant, client) || !linkedAccountBoundaryMatches(selected, parent) || !validActorIdentifier(in.ExecutionID) || !browserResourceID(in.CallID) || !in.AuthorizedUntil.After(time.Now()) || in.AuthorizedUntil.After(time.Now().Add(2*time.Minute)) || !browserActionValid(in.Action, selected.Browser.WebsiteURL) {

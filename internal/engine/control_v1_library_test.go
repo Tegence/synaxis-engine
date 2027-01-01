@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -1007,5 +1008,77 @@ func TestControlLibraryGrantedMetadataExcludesUnsharedVersions(t *testing.T) {
 	}
 	if len(detail.Versions) != 1 || detail.LatestVersion.ID != f.sharedV1.ID || strings.Contains(response.Body.String(), f.sharedV2.ID) {
 		t.Fatalf("revoked grant exposed version metadata: %s", response.Body)
+	}
+}
+
+type headRacingLibraryStore struct {
+	LibraryStore
+	newVersion LibraryArtifactVersion
+	raced      bool
+}
+
+func (s *headRacingLibraryStore) CreateLibraryArtifactGrant(ctx context.Context, grant LibraryArtifactGrant) (LibraryArtifactGrant, error) {
+	if !s.raced {
+		s.raced = true
+		if _, err := s.LibraryStore.CreateLibraryArtifactVersion(ctx, s.newVersion); err != nil {
+			return LibraryArtifactGrant{}, err
+		}
+	}
+	return s.LibraryStore.CreateLibraryArtifactGrant(ctx, grant)
+}
+
+func TestControlV1LibraryGrantRequireHeadRaceAndRevokeReasonValidation(t *testing.T) {
+	mux, store, key, now, _ := newHostedControlConsole(t)
+	f := newControlLibraryFixture(t, store)
+	ctx := context.Background()
+
+	// Direct FileStore precondition: non-head version rejected when RequireHead is true.
+	if _, err := store.CreateLibraryArtifactGrant(ctx, LibraryArtifactGrant{
+		ArtifactID: f.shared.ID, ArtifactVersionID: f.sharedV1.ID, ArtifactVersionDigest: f.sharedV1.Digest,
+		AgentSurfaceID: f.codex2.ID, CreatedBy: "usr_owner", RequireHead: true,
+	}); !errors.Is(err, ErrLibraryArtifactVersionNotFound) {
+		t.Fatalf("RequireHead non-head err=%v, want ErrLibraryArtifactVersionNotFound", err)
+	}
+	// Non-head succeeds when RequireHead is false, and RequireHead is never retained.
+	nonHead, err := store.CreateLibraryArtifactGrant(ctx, LibraryArtifactGrant{
+		ArtifactID: f.shared.ID, ArtifactVersionID: f.sharedV1.ID, ArtifactVersionDigest: f.sharedV1.Digest,
+		AgentSurfaceID: f.other.ID, CreatedBy: "usr_owner", RequireHead: false,
+	})
+	if err != nil || nonHead.RequireHead {
+		t.Fatalf("non-head grant=%+v err=%v", nonHead, err)
+	}
+	if _, err := store.RevokeLibraryArtifactGrant(ctx, f.shared.ID, nonHead.ID, "usr_owner", now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Revoke reason rejects control, bidi, and line/paragraph separator characters.
+	revokePath := "/control/v1/library/artifacts/" + f.shared.ID + "/grants/" + nonHead.ID + "/revoke"
+	for _, bad := range []string{"bad\u202ereason", "bad\nreason", "bad\x00reason", "bad\u2028reason", "bad\u200breason"} {
+		body, _ := json.Marshal(map[string]string{"reason": bad})
+		expectControlProblem(t, controlLibraryRequest(t, mux, key, now, "usr_owner", "owner", http.MethodPost, revokePath, string(body), ""), http.StatusBadRequest, controlCodeValidationFailed)
+	}
+
+	// Simulate a concurrent version append landing between the handler precheck
+	// and the store write: the store's atomic RequireHead check must refuse and
+	// the route must answer 409 grant_source_changed with no grant created.
+	verifier, raceKey, raceNow := newActorVerifier(t)
+	gateway := NewGateway(store, nil)
+	gateway.SetAudit(store)
+	raceAPI := NewConsoleAPI(
+		store, gateway, nil, "local-password", "local-secret", "https://engine.example", "https://app.example", "",
+		WithAdminToken("machine-token"), WithLocalAdminAuth(false), WithPlatformActorVerifier(verifier),
+	)
+	raceAPI.libraryStore = &headRacingLibraryStore{
+		LibraryStore: store,
+		newVersion: LibraryArtifactVersion{
+			ArtifactID: f.owned.ID, Format: LibraryArtifactFormatMarkdown, Body: "v2 landed mid-grant", CreatedBy: "usr_operator",
+		},
+	}
+	raceMux := http.NewServeMux()
+	raceAPI.Routes(raceMux)
+	grantBody := `{"recipientClientId":"` + f.codex2.ID + `","versionId":"` + f.ownedV1.ID + `","digest":"` + f.ownedV1.Digest + `"}`
+	expectControlProblem(t, controlLibraryRequest(t, raceMux, raceKey, raceNow, "usr_owner", "owner", http.MethodPost, "/control/v1/library/artifacts/"+f.owned.ID+"/grants", grantBody, ""), http.StatusConflict, controlCodeGrantSourceChanged)
+	if stored, err := store.LibraryArtifactGrants(ctx, f.owned.ID); err != nil || len(stored) != 0 {
+		t.Fatalf("raced grant must not persist: grants=%+v err=%v", stored, err)
 	}
 }

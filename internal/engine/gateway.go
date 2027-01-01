@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -138,6 +140,8 @@ type Gateway struct {
 	// coord is multi-instance coordination (instance_coordination.go):
 	// credential and watch leases, and cross-instance projection sync.
 	coord instanceCoordination
+
+	managedOAuth *ManagedMCPOAuth
 }
 
 // MetricsSnapshot returns a point-in-time copy of Gateway operational counters.
@@ -185,6 +189,10 @@ func NewGateway(store AccountStore, mcpServer *server.MCPServer) *Gateway {
 
 // SetAudit attaches an audit sink so tool calls are recorded.
 func (g *Gateway) SetAudit(a AuditSink) { g.audit = a }
+
+// SetManagedMCPOAuth attaches platform-managed OAuth credentials used when
+// refreshing tokens for managed MCP accounts.
+func (g *Gateway) SetManagedMCPOAuth(m *ManagedMCPOAuth) { g.managedOAuth = m }
 
 // SetRecordPayloads opts the DEFAULT /mcp endpoint into payload recording
 // (connector endpoints carry their own per-connector Record flag). Wired from
@@ -356,6 +364,9 @@ func (g *Gateway) refreshAccount(ctx context.Context, name, expectedIncarnationI
 	var member MemberCredential
 	var members MemberCredentialStore
 	if subject != "" {
+		if !a.MemberCredentials || a.IsPersonal() {
+			return ErrAccountIncarnation
+		}
 		var found bool
 		if members, found = g.memberCredentialStore(); !found {
 			return ErrMemberCredentialMissing
@@ -381,7 +392,11 @@ func (g *Gateway) refreshAccount(ctx context.Context, name, expectedIncarnationI
 	if err := lock.confirm(ctx); err != nil {
 		return err // never spend the token without still holding the lease
 	}
-	nt, err := refresh(ctx, meta, refreshToken, a.ClientID, a.ClientSecret)
+	clientID, clientSecret, managed, ok := g.managedOAuth.RefreshCredentialsForAccount(a)
+	if managed && !ok {
+		return errors.New("managed OAuth app is unavailable or rotated; reconnect this account")
+	}
+	nt, err := refresh(ctx, meta, refreshToken, clientID, clientSecret)
 	if err != nil {
 		return err
 	}
@@ -418,13 +433,51 @@ func (g *Gateway) CompleteOAuthLocked(ctx context.Context, precondition OAuthCom
 // aggregateAccount connects to one account, lists its tools, and registers each
 // (prefixed) tool with a handler that routes tools/call back to that upstream.
 func (g *Gateway) aggregateAccount(ctx context.Context, a Account) (int, error) {
-	up := g.upstreamFor(a)
 	begun := time.Now()
 	tools, err := g.listAccountTools(ctx, a)
 	if err != nil {
+		// A refused sign-in is certain, and it is why this account has no
+		// tools now. Anything else is left to the next probe: an Engine that
+		// is starting times out for reasons of its own.
+		if looksLikeAuthFailure(err) {
+			g.recordHealth(a, healthProbeRow(a, begun, 0, err, ctx), begun, true)
+		}
 		return 0, err
 	}
 	g.recordListedHealth(a, begun, len(tools))
+	return g.projectAccountTools(ctx, a, tools, begun)
+}
+
+// projectAccountTools registers a listing of a that began at begun.
+func (g *Gateway) projectAccountTools(ctx context.Context, a Account, tools []mcp.Tool, begun time.Time) (int, error) {
+	definitions := toolDefinitions(a, tools)
+	review, err := g.observeTools(ctx, a, definitions, begun)
+	if err != nil {
+		return 0, fmt.Errorf("record listed tools: %w", err)
+	}
+	if review.Hold {
+		// Recording it may have advanced the revision; project the current row.
+		if current, ok := g.store.Account(a.Name); ok && current.IncarnationID == a.IncarnationID && equalAccountSnapshotURL(current.URL, a.URL) {
+			a = current
+		}
+		if held := review.heldTools(); len(held) > 0 {
+			g.cleanupAccountLifecycle(
+				ctx,
+				a.Name,
+				"engine",
+				"tool was placed on hold pending review",
+				func(call PendingCall) bool { return held[call.Tool] },
+				false,
+				nil,
+			)
+			cleanupCtx, cancel := approvalWriteContext(ctx)
+			if _, err := g.withdrawAccountRetries(cleanupCtx, a.Name, slices.Collect(maps.Keys(held))); err != nil {
+				log.Printf("engine: withdraw retry approvals for held tools on %q: %v", a.Name, err)
+			}
+			cancel()
+		}
+	}
+	up := g.upstreamFor(a)
 	disabled := toSet(a.DisabledTools)
 	// names is the aggregate /mcp projection. Personal accounts are still
 	// cached below so a subject-bound client endpoint can expose them to its
@@ -436,11 +489,13 @@ func (g *Gateway) aggregateAccount(ctx context.Context, a Account) (int, error) 
 		if disabled[bare] {
 			continue // curated off — never register it, so Claude never sees it
 		}
+		if review.holds(bare, definitions[bare]) {
+			continue // new or changed at the provider and not accepted yet
+		}
 		if a.ReadOnly && !readOnlyTool(t, bare) {
 			continue // read-only account: mutating tools are never registered
 		}
-		override := a.ToolOverrides[bare]
-		governance, err := normalizedGovernancePreset(override.GovernancePreset)
+		governance, err := a.toolGovernance(bare, destructiveTool(t, bare))
 		if err != nil {
 			// A malformed value can exist only through an old/imported durable
 			// record. Do not turn an unrecognised safety policy into a live
@@ -566,6 +621,9 @@ func (g *Gateway) accountToolHandler(a Account, upRef *Upstream, bareName string
 		res, err := execution.result, execution.callErr
 		if err != nil {
 			g.metrics.UpstreamErrors.Add(1)
+			if up == upRef { // the account's own sign-in, not one member's
+				g.checkAfterAuthFailure(ctx, a, err)
+			}
 		}
 		if execution.usageErr != nil {
 			res, err = UsageToolResult(execution.usageErr), nil
@@ -738,6 +796,20 @@ type ToolInfo struct {
 	// distinguish "unknown" from a genuine zero-byte tool.
 	SizeBytes   int             `json:"sizeBytes"`
 	InputSchema json.RawMessage `json:"inputSchema,omitempty"`
+	// Change is added or changed when the definition was not accepted yet
+	// (tool_review.go). Held means agents do not get the tool until it is.
+	Change          string `json:"change,omitempty"`
+	Held            bool   `json:"held,omitempty"`
+	ConnectionScope string `json:"connectionScope,omitempty"`
+	Revision        int64  `json:"revision,omitempty"`
+}
+
+func accountScopeString(a Account) string {
+	scope, err := normalizedConnectionScope(a.ConnectionScope)
+	if err != nil {
+		return ""
+	}
+	return string(scope)
 }
 
 // ListAccountTools lists every tool an account exposes upstream, marked with
@@ -758,6 +830,10 @@ func (g *Gateway) ListAccountTools(ctx context.Context, name string) ([]ToolInfo
 	tools, err := g.accountToolsForConsole(ctx, a)
 	if err != nil {
 		return nil, err
+	}
+	review, reviewed, err := g.toolReview(ctx, a)
+	if err != nil {
+		return nil, &toolListingError{status: toolListingStatusError, err: err}
 	}
 	disabled := toSet(a.DisabledTools)
 	out := make([]ToolInfo, 0, len(tools))
@@ -781,11 +857,11 @@ func (g *Gateway) ListAccountTools(ctx context.Context, name string) ([]ToolInfo
 		// must not offer a conflicting classification.
 		ro := readOnlyTool(t, bare)
 		de := t.Annotations.DestructiveHint != nil && *t.Annotations.DestructiveHint
-		preset, err := normalizedGovernancePreset(override.GovernancePreset)
-		if err != nil {
+		preset, err := a.toolGovernance(bare, destructiveTool(t, bare))
+		if err != nil || preset == GovernancePresetStandard {
 			// Keep the management listing available so an administrator can
 			// replace a malformed imported value. The live projection above is
-			// still fail-closed.
+			// still fail-closed. The console shows "standard" as no preset.
 			preset = ""
 		}
 		sizeBytes := advertisedToolSize(a, t, bare)
@@ -798,7 +874,12 @@ func (g *Gateway) ListAccountTools(ctx context.Context, name string) ([]ToolInfo
 				inputSchema = wire.InputSchema
 			}
 		}
-		out = append(out, ToolInfo{Name: bare, Alias: override.Alias, Title: title, Description: description, Enabled: !disabled[bare], ReadOnly: ro, Destructive: de, Annotations: toolHintsFrom(t), GovernancePreset: preset, SizeBytes: sizeBytes, InputSchema: inputSchema})
+		change, held := "", false
+		if reviewed {
+			definition := newToolDefinition(t)
+			change, held = review.changeOf(bare, definition), review.holds(bare, definition)
+		}
+		out = append(out, ToolInfo{Name: bare, Alias: override.Alias, Title: title, Description: description, Enabled: !disabled[bare], ReadOnly: ro, Destructive: de, Annotations: toolHintsFrom(t), GovernancePreset: preset, SizeBytes: sizeBytes, InputSchema: inputSchema, Change: change, Held: held, ConnectionScope: accountScopeString(a), Revision: a.Revision})
 	}
 	return out, nil
 }
@@ -915,10 +996,41 @@ func (g *Gateway) removeRootProjectionLive(account Account) bool {
 	return true
 }
 
+// cleanupAccountLifecycle cancels matching parked approvals (waking local
+// waiters) and optionally revokes matching standing allowances for account.
+func (g *Gateway) cleanupAccountLifecycle(
+	ctx context.Context,
+	account, actor, cancelNote string,
+	matchApproval func(PendingCall) bool,
+	revokeAllowances bool,
+	matchAllowance func(ApprovalAllowance) bool,
+) {
+	if account == "" {
+		return
+	}
+	cleanupCtx, cancel := approvalWriteContext(ctx)
+	defer cancel()
+	if actor == "" {
+		actor = endpointCleanupActor(ctx)
+	}
+	if _, err := g.CancelAccountApprovalsWhere(cleanupCtx, account, actor, cancelNote, matchApproval); err != nil {
+		log.Printf("engine: cancel pending approvals for account %q: %v", account, err)
+	}
+	if revokeAllowances {
+		if err := g.revokeAccountAllowances(cleanupCtx, account, matchAllowance); err != nil {
+			log.Printf("engine: revoke standing allowances for account %q: %v", account, err)
+		}
+	}
+}
+
 // RemoveAccount unregisters an account's tools from the live MCP server.
 func (g *Gateway) RemoveAccount(name, expectedIncarnationID string) {
 	g.removeAccountLive(name, expectedIncarnationID)
 	g.RefreshConnectors(context.Background())
+	g.cleanupAccountLifecycle(context.Background(), name, "engine", "connection was removed", nil, true, nil)
+	if _, err := g.withdrawAccountRetries(context.Background(), name, nil); err != nil {
+		log.Printf("engine: withdraw retry approvals for removed account %q: %v", name, err)
+	}
 }
 
 // ReplaceAccount re-aggregates one account (after a token/meta change) so its
@@ -1156,6 +1268,11 @@ func (g *Gateway) launchHealthProbe(ctx context.Context, a Account, background b
 		defer cancel()
 		tools, err := g.listAccountTools(probeCtx, a)
 		stopDeadline()
+		if err == nil {
+			// Before the probe settles, so whoever waited on it reads tools
+			// that match what it just listed.
+			g.noticeToolChanges(a, tools, begun)
+		}
 		// The registry represents active provider work, which ends here. It
 		// is left only after the row is recorded, so a poll in between reads
 		// that row instead of starting a duplicate probe, and before waiters
@@ -1461,6 +1578,24 @@ func (g *Gateway) recordListedHealth(a Account, begun time.Time, toolCount int) 
 	g.recordHealth(a, healthProbeRow(a, begun, toolCount, nil, nil), begun, false)
 }
 
+// checkAfterAuthFailure probes a after a tool call that its provider refused
+// for want of a sign-in. The next health sweep may be half an hour away, and
+// until then the connection would still read as working. Only the probe's own
+// answer is recorded: the refusal may come from the one tool, or predate a
+// reconnect.
+func (g *Gateway) checkAfterAuthFailure(ctx context.Context, a Account, callErr error) {
+	if !looksLikeAuthFailure(callErr) {
+		return
+	}
+	current, ok := g.store.Account(a.Name)
+	if !ok || current.IncarnationID != a.IncarnationID {
+		return
+	}
+	if _, known := g.knownAuthFailure(current); !known {
+		g.launchHealthProbe(context.WithoutCancel(ctx), current, true)
+	}
+}
+
 // knownAuthFailure reports why a console listing must not dial a: it was
 // never authorized, or its exact current credentials were refused within the
 // stale limit. Only a failed row recorded for these exact credentials can
@@ -1591,6 +1726,11 @@ func (g *Gateway) accountProjected(a Account) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if a.IncarnationID == "" || g.projectedIncarnations[a.Name] != a.IncarnationID {
+		return false
+	}
+	// The listing matters too: an account whose tools are all disabled or held
+	// has nothing cached to compare.
+	if s, ok := g.toolSnapshots[a.Name]; ok && !s.matches(a) {
 		return false
 	}
 	for _, t := range g.cached[a.Name] {
@@ -1789,6 +1929,7 @@ func (g *Gateway) tick(ctx context.Context) {
 	g.evalAlerts(ctx, rows)
 	g.reconcileProjection(ctx, healthy)
 	g.purgeAudit(ctx)
+	g.reportConnectionHealth(ctx, rows)
 }
 
 // purgeAudit applies audit retention: rows older than the window are deleted.
@@ -1884,7 +2025,7 @@ func (g *Gateway) evalAlertLocked(ctx context.Context, h AccountHealth) {
 		delete(g.failStreak, h.UUID)
 		if was {
 			message := fmt.Sprintf("✅ Synaxis: account %q recovered", h.UUID)
-			g.fireEvent(WebhookEvent{
+			g.fireHealthEvent(WebhookEvent{
 				Event: EventUpstreamRecovered, ID: h.UUID, Account: accountDisplay(g.store, h.UUID),
 				Summary: "The probe succeeded again.", Text: message, Content: message,
 			})
@@ -1908,7 +2049,7 @@ func (g *Gateway) evalAlertLocked(ctx context.Context, h AccountHealth) {
 	if recovery != "" {
 		summary += fmt.Sprintf(" Recommended recovery: %s.", recovery)
 	}
-	g.fireEvent(WebhookEvent{
+	g.fireHealthEvent(WebhookEvent{
 		Event: EventUpstreamDown, ID: h.UUID, Account: accountDisplay(g.store, h.UUID),
 		Summary: summary, Text: message, Content: message,
 	})

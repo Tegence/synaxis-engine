@@ -287,7 +287,7 @@ func TestFileStoreAccountIncarnationIsStoreOwnedImmutableAndNeverReused(t *testi
 	if err := store.Delete(ctx, recreated.Name, first.IncarnationID, first.Revision); !errors.Is(err, ErrAccountIncarnation) {
 		t.Fatalf("stale Delete = %v, want ErrAccountIncarnation", err)
 	}
-	if _, err := store.SetBearerToken(ctx, recreated.Name, first.IncarnationID, "stale-bearer", first.Revision); !errors.Is(err, ErrAccountIncarnation) {
+	if _, err := store.SetBearerToken(ctx, recreated.Name, first.IncarnationID, "stale-bearer", "usr_test", first.Revision); !errors.Is(err, ErrAccountIncarnation) {
 		t.Fatalf("stale SetBearerToken = %v, want ErrAccountIncarnation", err)
 	}
 	target, err := store.CreateConnectionNamespace(ctx, ConnectionNamespace{Label: "Replacement target"})

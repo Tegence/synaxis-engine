@@ -2,6 +2,8 @@ package oauthas
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -161,5 +163,30 @@ func TestRevokeAllInvalidatesWorkspaceAccessAndRefreshGrants(t *testing.T) {
 	newToken, ok := s.signAccess("client-1", "https://gw.example.com/mcp")
 	if !ok || !s.validAccess(newToken, "/mcp") {
 		t.Fatal("legitimate members must be able to reauthorize after revocation")
+	}
+}
+
+func TestPRMRefusesUnservedResourcePaths(t *testing.T) {
+	s := New("https://gw.example.com", "pw", "secret")
+	mux := http.NewServeMux()
+	s.Routes(mux)
+
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{
+		{"/.well-known/oauth-protected-resource", http.StatusOK},
+		{"/.well-known/oauth-protected-resource/mcp", http.StatusOK},
+		{"/.well-known/oauth-protected-resource/mcp/team", http.StatusOK},
+		{"/.well-known/oauth-protected-resource/mcp/clients/agent", http.StatusOK},
+		{"/.well-known/oauth-protected-resource/api/v1/mcp", http.StatusNotFound},
+		{"/.well-known/oauth-protected-resource/other", http.StatusNotFound},
+	} {
+		r := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != tc.status {
+			t.Errorf("GET %s = %d, want %d", tc.path, w.Code, tc.status)
+		}
 	}
 }

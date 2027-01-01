@@ -197,6 +197,23 @@ func testMemberSkillsIsolationAndLifecycle(t *testing.T, s memberSkillTestStore)
 	if e != nil || len(detached.Skill.Bindings) != 0 {
 		t.Fatalf("detach=%+v %v", detached, e)
 	}
+	// Reject control characters in skill names on both create and version rename.
+	badCreate := otherR
+	badCreate.Operation = "create"
+	badCreate.Name = "Bad\nName"
+	badCreate.Instructions = "x"
+	if _, err := s.MemberLibrarySkills(ctx, badCreate); err == nil {
+		t.Fatal("control character accepted in create skill name")
+	}
+	badRename := r
+	badRename.Operation = "version"
+	badRename.SkillID = id
+	badRename.BaseVersionID = v1
+	badRename.Name = "Bad\tName"
+	badRename.Instructions = "x"
+	if _, err := s.MemberLibrarySkills(ctx, badRename); err == nil {
+		t.Fatal("control character accepted in version skill rename")
+	}
 	// Same display name is valid for another member without slug collisions.
 	otherR.Operation = "create"
 	otherR.Name = r.Name
@@ -249,6 +266,29 @@ func testMemberSkillsIsolationAndLifecycle(t *testing.T, s memberSkillTestStore)
 	r.VersionID = v1
 	if _, e := s.MemberLibrarySkills(ctx, r); !errors.Is(e, ErrLibraryMemberSkillAccess) {
 		t.Fatalf("revoked agent attach=%v", e)
+	}
+	// Hidden formatting/bidi characters, NUL bytes, and empty instructions are rejected.
+	badDesc := "Bad\u200bdescription"
+	for _, tc := range []struct {
+		name string
+		req  LibraryMemberSkillRequest
+	}{
+		{"bidi_name_create", LibraryMemberSkillRequest{Subject: owner, SubjectIDs: []string{owner}, Operation: "create", Name: "Bad\u202eSkill", Instructions: "ok"}},
+		{"zwsp_desc_create", LibraryMemberSkillRequest{Subject: owner, SubjectIDs: []string{owner}, Operation: "create", Name: "Good", Description: &badDesc, Instructions: "ok"}},
+		{"empty_instructions_create", LibraryMemberSkillRequest{Subject: owner, SubjectIDs: []string{owner}, Operation: "create", Name: "Good", Instructions: "   "}},
+		{"nul_instructions_create", LibraryMemberSkillRequest{Subject: owner, SubjectIDs: []string{owner}, Operation: "create", Name: "Good", Instructions: "bad\x00body"}},
+		{"bidi_name_version", LibraryMemberSkillRequest{Subject: owner, SubjectIDs: []string{owner}, Operation: "version", SkillID: id, BaseVersionID: v1, Name: "Bad\u202eRename", Instructions: "ok"}},
+		{"zwsp_changelog_version", LibraryMemberSkillRequest{Subject: owner, SubjectIDs: []string{owner}, Operation: "version", SkillID: id, BaseVersionID: v1, Instructions: "ok", Changelog: "note\u200bhidden"}},
+		{"nul_instructions_version", LibraryMemberSkillRequest{Subject: owner, SubjectIDs: []string{owner}, Operation: "version", SkillID: id, BaseVersionID: v1, Instructions: "bad\x00body"}},
+	} {
+		if _, e := s.MemberLibrarySkills(ctx, tc.req); e == nil {
+			t.Fatalf("%s unexpectedly succeeded", tc.name)
+		}
+	}
+	// Guarded unbind on a nonexistent skill returns ErrLibrarySkillNotFound on both FileStore and PgStore.
+	missingUnbind := LibraryMemberSkillRequest{Subject: owner, SubjectIDs: []string{owner, agent}, Operation: "unbind", SkillID: "skill_missing_" + suffix, BindingID: "bind_missing", AgentSurfaceID: client.ID}
+	if _, e := s.MemberLibrarySkills(ctx, missingUnbind); !errors.Is(e, ErrLibrarySkillNotFound) {
+		t.Fatalf("missing skill unbind=%v, want ErrLibrarySkillNotFound", e)
 	}
 }
 func TestControlMemberSkillsServiceOnlyAndScope(t *testing.T) {

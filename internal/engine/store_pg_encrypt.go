@@ -10,16 +10,16 @@ import (
 )
 
 func (s *PgStore) encryptAccountSecrets(a Account) (clientSecret, accessToken, refreshToken, bearerToken string, err error) {
-	if clientSecret, err = s.enc(a.ClientSecret); err != nil {
+	if clientSecret, err = s.ensureEnc(a.ClientSecret); err != nil {
 		return "", "", "", "", fmt.Errorf("encrypt client secret: %w", err)
 	}
-	if accessToken, err = s.enc(a.AccessToken); err != nil {
+	if accessToken, err = s.ensureEnc(a.AccessToken); err != nil {
 		return "", "", "", "", fmt.Errorf("encrypt access token: %w", err)
 	}
-	if refreshToken, err = s.enc(a.RefreshToken); err != nil {
+	if refreshToken, err = s.ensureEnc(a.RefreshToken); err != nil {
 		return "", "", "", "", fmt.Errorf("encrypt refresh token: %w", err)
 	}
-	if bearerToken, err = s.enc(a.BearerToken); err != nil {
+	if bearerToken, err = s.ensureEnc(a.BearerToken); err != nil {
 		return "", "", "", "", fmt.Errorf("encrypt bearer token: %w", err)
 	}
 	return clientSecret, accessToken, refreshToken, bearerToken, nil
@@ -201,7 +201,7 @@ func (s *PgStore) encryptTextTableColumns(ctx context.Context, table, idCol stri
 			updated := make([]string, len(columns))
 			changed := false
 			for i, raw := range item.vals {
-				encVal, err := s.enc(raw)
+				encVal, err := s.ensureEnc(raw)
 				if err != nil {
 					return fmt.Errorf("encrypt %s %q (%s): %w", label, item.id, columns[i], err)
 				}
@@ -234,7 +234,7 @@ func (s *PgStore) encryptTextTableColumns(ctx context.Context, table, idCol stri
 var (
 	accountSecretColumns        = []string{"client_secret", "access_token", "refresh_token", "bearer_token"}
 	callPayloadColumns          = []string{"args", "result", "error"}
-	pendingCallEncryptedColumns = []string{"args", "decided_by", "decision_note"}
+	pendingCallEncryptedColumns = []string{"args", "decided_by", "decision_note", "retry_approved_by"}
 )
 
 // encryptExistingAccounts verifies the key against an existing sealed secret,
@@ -419,15 +419,15 @@ func (s *PgStore) encryptExistingCallPayloads(ctx context.Context) error {
 			return nil
 		}
 		for _, payload := range payloads {
-			args, err := s.enc(payload.args)
+			args, err := s.ensureEnc(payload.args)
 			if err != nil {
 				return fmt.Errorf("encrypt call %d arguments: %w", payload.id, err)
 			}
-			result, err := s.enc(payload.result)
+			result, err := s.ensureEnc(payload.result)
 			if err != nil {
 				return fmt.Errorf("encrypt call %d result: %w", payload.id, err)
 			}
-			errTxt, err := s.enc(payload.errTxt)
+			errTxt, err := s.ensureEnc(payload.errTxt)
 			if err != nil {
 				return fmt.Errorf("encrypt call %d error: %w", payload.id, err)
 			}

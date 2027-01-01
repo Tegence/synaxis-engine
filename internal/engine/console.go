@@ -12,10 +12,16 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"narthex/backend/internal/ratelimit"
 )
+
+type callTriageLock struct {
+	mu   sync.Mutex
+	refs int
+}
 
 // connector is the console's view of the OAuth connect flow — the subset of
 // *Connector that handleConnect / handleOAuthCallback drive. It exists as an
@@ -24,9 +30,15 @@ import (
 // creds reach StartConnect without standing up a real authorization server.
 // *Connector satisfies it, so production wiring is unchanged.
 type connector interface {
-	StartConnect(ctx context.Context, name, label, group, url, redirectURI string, sc *StaticCreds) (string, error)
-	StartMemberConnect(ctx context.Context, account Account, subject, redirectURI string) (string, error)
-	FinishConnect(ctx context.Context, state, code string) (name string, toolCount int, err error)
+	StartConnect(ctx context.Context, actorSubject, name, label, group, url, redirectURI string, sc *StaticCreds) (ConnectStartResult, error)
+	StartMemberConnect(ctx context.Context, account Account, subject, redirectURI string) (ConnectStartResult, error)
+}
+
+type managedConnector interface {
+	StartManagedConnect(ctx context.Context, actorSubject, name, label, group, upstreamURL, provider, scope string) (ConnectStartResult, error)
+	StartManagedMemberConnect(ctx context.Context, account Account, subject string) (ConnectStartResult, error)
+	StartBundleConnect(ctx context.Context, actorSubject string, targets []BundleTarget, redirectURI string, managed bool, sc *StaticCreds) (ConnectStartResult, error)
+	FinishManagedConnect(ctx context.Context, actorSubject, state, browserProof, code string, denied bool, authorize func(context.Context, Account, bool) error) (ConnectCompleteResult, error)
 }
 
 // ConsoleAPI is the management API the web console talks to — folded INTO the
@@ -35,6 +47,7 @@ type connector interface {
 type ConsoleAPI struct {
 	browserSignIn    *BrowserSignInService
 	accountOAuth     *LinkedAccountOAuth
+	managedMCPOAuth  *ManagedMCPOAuth
 	store            AccountStore
 	connStore        ConnectorStore      // store's connector facet; nil = connectors unsupported (501)
 	nsStore          NamespaceStore      // store's endpoint-bundle facet; nil = endpoints unsupported (501)
@@ -57,6 +70,7 @@ type ConsoleAPI struct {
 	localAdminAuth   bool
 	actorVerifier    *PlatformActorVerifier
 	revokeOAuth      func(context.Context) error
+	oauthApps        OAuthApps
 	secret           []byte
 	selfURL          string   // engine's own public base (issuer)
 	consoleURL       string   // where to bounce the browser after OAuth
@@ -87,6 +101,48 @@ type ConsoleAPI struct {
 	// server's IssueResourceAccess). nil leaves the workload-token route and
 	// the workload-clients capability unavailable.
 	workloadTokens WorkloadTokenIssuer
+	triageMu       sync.Mutex
+	triageLocks    map[int64]*callTriageLock
+}
+
+func (c *ConsoleAPI) lockCallTriage(id int64) func() {
+	c.triageMu.Lock()
+	if c.triageLocks == nil {
+		c.triageLocks = map[int64]*callTriageLock{}
+	}
+	entry := c.triageLocks[id]
+	if entry == nil {
+		entry = &callTriageLock{}
+		c.triageLocks[id] = entry
+	}
+	entry.refs++
+	c.triageMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		c.triageMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(c.triageLocks, id)
+		}
+		c.triageMu.Unlock()
+	}
+}
+
+// callRecordIsPrivate reports whether rec belongs to a personal connection,
+// or nil when neither the row nor a live connection can tell.
+func (c *ConsoleAPI) callRecordIsPrivate(rec CallRecord) *bool {
+	private := rec.AccountOwnerSubject != ""
+	if !private {
+		a, found := c.store.Account(rec.Account)
+		// A row bound to an incarnation also records its owner, if it had one.
+		if !found && rec.AccountIncarnationID == "" {
+			return nil
+		}
+		private = found && a.IsPersonal()
+	}
+	return &private
 }
 
 // ConsoleOption configures optional management API behavior without forcing
@@ -257,14 +313,89 @@ type serverDTO struct {
 	ConnectURL            string `json:"connectUrl,omitempty"`
 	// ReadOnly mirrors Account.ReadOnly for legacy management clients.
 	ReadOnly bool `json:"readOnly"`
+	// AskBeforeDestructive: a person approves every call of a tool that
+	// deletes or destroys, unless the tool has a preset of its own.
+	AskBeforeDestructive bool `json:"askBeforeDestructive"`
 	// MemberCredentials: each member's agent calls this connection with that
 	// member's own account.
 	MemberCredentials bool `json:"memberCredentials,omitempty"`
 	// CallerDelegated marks a caller-delegated account (approvals happen at
 	// its upstream); the same block as the control-v1 connection DTO.
 	CallerDelegated *callerDelegatedDTO `json:"callerDelegated,omitempty"`
+	// InitialVerification is populated only on token-auth creation (POST /api/servers)
+	// so callers can surface truthful "saved, not live yet" recovery without
+	// asking the user to create a duplicate connection.
+	InitialVerification *initialVerificationDTO `json:"initialVerification,omitempty"`
+	// OAuthApp is present when the connection signs in with its own
+	// pre-registered OAuth app, whose credentials POST .../connect can replace.
+	// Only serverDTOs sets it, and only for an actor who may do that.
+	OAuthApp *oauthAppDTO `json:"oauthApp,omitempty"`
+	// SignedInBy is Account.CredentialSubject, for the same actors. Only
+	// serverDTOs sets it.
+	SignedInBy string `json:"signedInBy,omitempty"`
 }
 
+// initialVerificationDTO reports the outcome of the initial live check after
+// saving a bearer-token connection. Error copy is always sanitized by
+// toolListingFailurePresentation; bearer tokens and raw upstream bodies never
+// appear here.
+type initialVerificationDTO struct {
+	Verified  bool   `json:"verified"`
+	ToolCount int    `json:"toolCount,omitempty"`
+	Code      string `json:"code,omitempty"`
+	Error     string `json:"error,omitempty"`
+	Recovery  string `json:"recovery,omitempty"`
+}
+
+// oauthAppDTO is the secret-free projection of a pre-registered OAuth app.
+// The client secret is reported only as set.
+type oauthAppDTO struct {
+	ClientID        string `json:"clientId,omitempty"`
+	Scope           string `json:"scope"`
+	ClientSecretSet bool   `json:"clientSecretSet"`
+	Managed         bool   `json:"managed,omitempty"`
+	ManagedProvider string `json:"managedProvider,omitempty"`
+}
+
+func newOAuthAppDTO(a Account) *oauthAppDTO {
+	if a.AuthMode != "oauth" || !hasStaticOAuthApp(a) {
+		return nil
+	}
+	if isManagedMCPAccount(a) {
+		return &oauthAppDTO{
+			Scope:           a.Scope,
+			Managed:         true,
+			ManagedProvider: ManagedMCPProviderForURL(a.URL),
+		}
+	}
+	return &oauthAppDTO{ClientID: a.ClientID, Scope: a.Scope, ClientSecretSet: a.ClientSecret != ""}
+}
+
+// serverDTOs projects accounts for one actor. Every console response that
+// returns a connection goes through it, so oauthApp reaches only an actor who
+// may manage that connection: the boundary handleConnect enforces. namespaces
+// carries ownership lookups the caller already made.
+func (c *ConsoleAPI) serverDTOs(ctx context.Context, actor PlatformActor, namespaces *namespaceCache, accounts []Account) []serverDTO {
+	if !connectionNamespaceAdministrator(actor) {
+		c.loadOwnershipNamespaces(ctx, namespaces, accounts)
+	}
+	out := make([]serverDTO, 0, len(accounts))
+	for _, a := range accounts {
+		dto := toDTO(a)
+		if canManageAccountPreloaded(actor, a, namespaces.byID) {
+			dto.OAuthApp = newOAuthAppDTO(a)
+			dto.SignedInBy = credentialPerson(a)
+		}
+		out = append(out, dto)
+	}
+	return out
+}
+
+func (c *ConsoleAPI) serverDTO(ctx context.Context, actor PlatformActor, a Account) serverDTO {
+	return c.serverDTOs(ctx, actor, newNamespaceCache(), []Account{a})[0]
+}
+
+// toDTO is the part of the projection that does not depend on the actor.
 func toDTO(a Account) serverDTO {
 	display := a.Label
 	if display == "" {
@@ -282,12 +413,19 @@ func toDTO(a Account) serverDTO {
 		ConnectionNamespace: a.Group, ConnectionNamespaceID: a.ConnectionNamespaceID,
 		ConnectionScope: string(a.ConnectionScope), OwnerSubject: a.OwnerSubject, Revision: a.Revision, Group: a.Group,
 		Transport: "http", URL: a.URL, Status: "", ErrorStatus: "NONE", AuthState: auth,
-		ReadOnly: a.ReadOnly, MemberCredentials: a.MemberCredentials,
+		ReadOnly: a.ReadOnly, AskBeforeDestructive: a.AsksBeforeDestructive(), MemberCredentials: a.MemberCredentials,
 		CallerDelegated: newCallerDelegatedDTO(a),
 	}
 }
 
-func (c *ConsoleAPI) Routes(mux *http.ServeMux) {
+// consoleMux is where the console's routes are registered: the Engine's
+// *http.ServeMux, or a test's recorder that lists every one of them
+// (route_access_test.go).
+type consoleMux interface {
+	HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request))
+}
+
+func (c *ConsoleAPI) Routes(mux consoleMux) {
 	c.knowledgeRoutes(mux)
 	pub := func(fn http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -310,6 +448,21 @@ func (c *ConsoleAPI) Routes(mux *http.ServeMux) {
 			fn(w, authorized)
 		}
 	}
+	// service is sec for the workspace-wide controls that only Platform's own
+	// service actor may use on a hosted Engine. A member's assertion, whatever
+	// the role, is refused: Platform decides who may ask, then calls as itself.
+	service := func(fn http.HandlerFunc) http.HandlerFunc {
+		return sec(func(w http.ResponseWriter, r *http.Request) {
+			if c.actorVerifier != nil {
+				actor, ok := PlatformActorFromContext(r.Context())
+				if !ok || actor.Role != "service" || actor.UserID != platformServiceActorID {
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": "this route requires the Platform service"})
+					return
+				}
+			}
+			fn(w, r)
+		})
+	}
 	// Deliberately separate from /api/health: these public probes never expose
 	// account or upstream health details. /healthz is process liveness, while
 	// /readyz verifies the durable store and refuses traffic during draining.
@@ -319,7 +472,9 @@ func (c *ConsoleAPI) Routes(mux *http.ServeMux) {
 	if c.localAdminAuth {
 		mux.HandleFunc("/api/login", pub(c.handleLogin))
 	}
-	mux.HandleFunc("/api/oauth/callback", pub(c.handleOAuthCallback)) // state-guarded, no bearer
+	mux.HandleFunc("/api/oauth/callback", pub(c.handleOAuthCallback)) // hands state+code to the console, no bearer
+	mux.HandleFunc("/api/oauth/complete", sec(c.handleOAuthComplete))
+	mux.HandleFunc("/api/oauth/bundle-connect", sec(c.handleBundleConnect))
 	mux.HandleFunc("/api/gateway", sec(c.handleGateway))
 	mux.HandleFunc("/api/health", sec(c.handleHealth))
 	mux.HandleFunc("/api/uptime", sec(c.handleUptime))
@@ -327,6 +482,8 @@ func (c *ConsoleAPI) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/logs/{id}", sec(c.handleLogByID))
 	mux.HandleFunc("/api/logs/{id}/replay", sec(c.handleLogReplay))
 	mux.HandleFunc("/api/logs/{id}/triage", sec(c.handleLogTriage))
+	mux.HandleFunc("/api/activity/calls", sec(c.handleActivityCalls))
+	mux.HandleFunc("/api/activity/summary", sec(c.handleActivitySummary))
 	mux.HandleFunc("/api/servers", sec(c.handleServers))
 	mux.HandleFunc("/api/account-oauth/{provider}/start", sec(c.linkedOAuthHandler(apiWire, false)))
 	mux.HandleFunc("/api/account-oauth/{provider}/complete", sec(c.linkedOAuthHandler(apiWire, true)))
@@ -351,6 +508,8 @@ func (c *ConsoleAPI) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/servers/{id}/tools", sec(c.handleTools))
 	mux.HandleFunc("POST /api/servers/{id}/tools/refresh", sec(c.handleToolsRefresh))
 	mux.HandleFunc("/api/servers/{id}/tools/{tool}", sec(c.handleToolPolicy))
+	mux.HandleFunc("/api/servers/{id}/tool-review", sec(c.handleToolReview))
+	mux.HandleFunc("GET /api/tool-reviews", sec(c.handleToolReviews))
 	mux.HandleFunc("/api/member-credentials", sec(c.handleMemberCredentials))
 	mux.HandleFunc("/api/member-credentials/{id}", sec(c.handleMemberCredential))
 	mux.HandleFunc("/api/member-credentials/{id}/connect", sec(c.handleMemberCredentialConnect))
@@ -366,11 +525,14 @@ func (c *ConsoleAPI) Routes(mux *http.ServeMux) {
 	// console never mints credentials or accepts an OAuth client ID directly;
 	// binding remains in the signed consent path.
 	mux.HandleFunc("/api/connection-grants", sec(c.handleConnectionGrants))
+	mux.HandleFunc("/api/connection-grants/{id}", sec(c.handleConnectionGrantByID))
 	mux.HandleFunc("/api/connection-grants/{id}/revoke", sec(c.handleConnectionGrantRevoke))
 	mux.HandleFunc("/control/v1/connection-grants", c.controlV1(c.handleConnectionGrants))
+	mux.HandleFunc("/control/v1/connection-grants/{id}", c.controlV1(c.handleConnectionGrantByID))
 	mux.HandleFunc("/control/v1/connection-grants/{id}/revoke", c.controlV1(c.handleConnectionGrantRevoke))
 	mux.HandleFunc("/control/v1/connection-grants/{id}/recipients", c.controlV1(c.handleConnectionGrantRecipients))
 	mux.HandleFunc("/control/v1/subjects/{subject}/access", c.controlV1(c.handleSubjectAccess))
+	mux.HandleFunc("/control/v1/subjects/{subject}/connections", c.controlV1(c.handleSubjectConnections))
 	mux.HandleFunc("/api/mcp-clients", sec(c.handleMCPClients))
 	mux.HandleFunc("/api/mcp-clients/{id}", sec(c.handleMCPClientByID))
 	mux.HandleFunc("/api/mcp-clients/{id}/namespaces", sec(c.handleMCPClientNamespaces))
@@ -389,12 +551,14 @@ func (c *ConsoleAPI) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/control/v1/mcp-clients", c.controlV1(c.handleControlMCPClients))
 	mux.HandleFunc("/control/v1/mcp-clients/{id}", c.controlV1(c.handleControlMCPClientByID))
 	mux.HandleFunc("/control/v1/mcp-clients/{id}/personal-connections", c.controlV1(c.handlePersonalWorkloadConnections))
+	c.registerEgressControlRoutes(mux)
 	mux.HandleFunc("/control/v1/mcp-clients/{id}/namespaces", c.controlV1(c.handleControlMCPClientNamespaces))
 	mux.HandleFunc("/control/v1/mcp-clients/{id}/oauth-client/reset", c.controlV1(c.handleControlMCPClientOAuthReset))
 	mux.HandleFunc("/control/v1/mcp-clients/{id}/revoke", c.controlV1(c.handleControlMCPClientRevoke))
 	mux.HandleFunc("/control/v1/mcp-clients/{id}/profile-binding", c.controlV1(c.handleControlMCPClientProfileBinding))
 	mux.HandleFunc("/control/v1/mcp-clients/{id}/connection-evidence", c.controlV1(c.handleControlMCPClientConnectionEvidence))
 	mux.HandleFunc("/control/v1/mcp-clients/{id}/lifecycle-state", c.controlV1(c.handleControlMCPClientLifecycleState))
+	mux.HandleFunc("/control/v1/mcp-clients/{id}/connections", c.controlV1(c.handleControlMCPClientConnections))
 	mux.HandleFunc("/control/v1/mcp-clients/{id}/activation-snapshot", c.controlV1(c.handleControlMCPClientActivationSnapshot))
 	// The Platform service mints a short-lived workload bearer here. Its
 	// success body is a credential, so the route skips Idempotency-Key replay
@@ -455,11 +619,13 @@ func (c *ConsoleAPI) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/mcp-clients/{id}/skill-authoring-lease/revoke", sec(c.handleMCPClientSkillAuthoringLeaseRevoke))
 	mux.HandleFunc("/api/connectors", sec(c.handleConnectors))
 	mux.HandleFunc("/api/connectors/{slug}", sec(c.handleConnectorBySlug))
+	mux.HandleFunc("/api/connectors/{slug}/rotate-tokens", sec(c.handleConnectorRotateTokens))
 	// Endpoint is the preferred product term for a reusable M:N account
 	// bundle. The namespace routes remain exact aliases for rolling upgrades
 	// and existing management clients.
 	mux.HandleFunc("/api/endpoints", sec(c.handleNamespaces))
 	mux.HandleFunc("/api/endpoints/{slug}", sec(c.handleNamespaceBySlug))
+	mux.HandleFunc("/api/endpoints/{slug}/rotate-tokens", sec(c.handleNamespaceRotateTokens))
 	mux.HandleFunc("/api/endpoints/{slug}/accounts/{account}", sec(c.handleNamespaceAccount))
 	mux.HandleFunc("/api/namespaces", sec(deprecatedHandler("route:/api/namespaces", c.handleNamespaces)))
 	mux.HandleFunc("/api/namespaces/{slug}", sec(deprecatedHandler("route:/api/namespaces", c.handleNamespaceBySlug)))
@@ -468,19 +634,23 @@ func (c *ConsoleAPI) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/config", sec(c.handlePortableConfig))
 	mux.HandleFunc("/api/config/import", sec(c.handlePortableConfigImport))
 	mux.HandleFunc("/api/approvals", sec(c.handleApprovals))
-	mux.HandleFunc("/api/oauth/revoke-all", sec(c.handleOAuthRevokeAll))
+	mux.HandleFunc("/api/oauth/revoke-all", service(c.handleOAuthRevokeAll))
+	mux.HandleFunc("GET /api/oauth/apps", service(c.handleOAuthApps))
+	mux.HandleFunc("POST /api/oauth/apps/disconnect", service(c.handleOAuthAppDisconnect))
 	// Activation is a deliberately narrow, credential-free control metric. In
 	// hosted mode it is reserved for the Platform service actor; it must never
 	// become a second way to enumerate connection metadata.
-	mux.HandleFunc("/api/activation", sec(c.handleActivation))
-	mux.HandleFunc("/api/usage", sec(c.handleUsage))
-	mux.HandleFunc("/api/usage/grant", sec(c.handleUsageGrant))
+	mux.HandleFunc("/api/activation", service(c.handleActivation))
+	mux.HandleFunc("/api/usage", service(c.handleUsage))
+	mux.HandleFunc("/api/usage/grant", service(c.handleUsageGrant))
 	mux.HandleFunc("/api/approvals/{id}/approve", sec(func(w http.ResponseWriter, r *http.Request) {
 		c.handleApprovalDecision(w, r, "approved")
 	}))
 	mux.HandleFunc("/api/approvals/{id}/deny", sec(func(w http.ResponseWriter, r *http.Request) {
 		c.handleApprovalDecision(w, r, "denied")
 	}))
+	mux.HandleFunc("/api/approvals/{id}/approve-retry", sec(c.handleApproveRetry))
+	mux.HandleFunc("/api/approvals/{id}/withdraw-retry", sec(c.handleWithdrawRetry))
 	// Standing allowances (allowances_console.go).
 	mux.HandleFunc("/api/approvals/{id}/always-allow", sec(c.handleApprovalAlwaysAllow))
 	mux.HandleFunc("/api/approval-allowances", sec(c.handleApprovalAllowances))
@@ -540,6 +710,7 @@ func (c *ConsoleAPI) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/library/memories", sec(c.handleLibraryMemories))
 	mux.HandleFunc("/api/library/memories/{id}", sec(c.handleLibraryMemoryByID))
 	mux.HandleFunc("/api/library/memories/{id}/versions", sec(c.handleLibraryMemoryVersions))
+	mux.HandleFunc("/api/library/memories/{id}/overlaps", sec(c.handleLibraryMemoryOverlaps))
 	mux.HandleFunc("/api/library/memories/{id}/review", sec(c.handleLibraryMemoryReview))
 	mux.HandleFunc("/api/library/memories/{id}/grants", sec(c.handleLibraryMemoryGrants))
 	mux.HandleFunc("/api/library/memories/{id}/grants/{grant}/revoke", sec(c.handleLibraryMemoryGrantRevoke))
@@ -646,8 +817,8 @@ func (c *ConsoleAPI) cors(w http.ResponseWriter, r *http.Request) bool {
 	// Platform-to-Engine actor assertion binds and accepts only a bare path
 	// with no query string. These headers therefore cross both the browser and
 	// Platform proxy without changing the signed actor path.
-	w.Header().Set("Access-Control-Allow-Headers", "Authorization,Content-Type,X-Synaxis-Logs-Before-Ts,X-Synaxis-Logs-Before-Id,X-Synaxis-Library-Cursor,X-Synaxis-Library-Limit,"+healthRefreshHeader)
-	w.Header().Set("Access-Control-Expose-Headers", "X-Synaxis-Library-Next-Cursor")
+	w.Header().Set("Access-Control-Allow-Headers", "Authorization,Content-Type,X-Synaxis-Logs-Before-Ts,X-Synaxis-Logs-Before-Id,X-Synaxis-Library-Cursor,X-Synaxis-Library-Limit,X-Synaxis-Library-Filter,"+activityQueryHeader+","+healthRefreshHeader)
+	w.Header().Set("Access-Control-Expose-Headers", "X-Synaxis-Library-Next-Cursor,X-Synaxis-Library-Review-Count")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return true
@@ -713,16 +884,26 @@ func (c *ConsoleAPI) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *ConsoleAPI) handleLogin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 	// Throttle by RemoteAddr host by default, so the limit cannot be bypassed
 	// by spoofing X-Forwarded-For. WithTrustProxyHeaders opts into keying on
 	// the trusted last X-Forwarded-For hop instead, for deployments behind an
 	// operator-controlled reverse proxy where RemoteAddr is always the proxy.
 	if !c.loginThrottle.Allow(ratelimit.ClientIP(r, c.trustProxyHeaders)) {
+		w.Header().Set("Retry-After", "60")
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many attempts, try again later"})
 		return
 	}
 	var req struct{ Password string }
-	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req)
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
 	password := sha256.Sum256([]byte(req.Password))
 	if subtle.ConstantTimeCompare(password[:], c.passwordDigest[:]) != 1 {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid password"})
@@ -832,6 +1013,9 @@ func (c *ConsoleAPI) handleGateway(w http.ResponseWriter, r *http.Request) {
 		"endpoint":                  "mcp",
 		"namespace":                 "narthex",
 		"ready":                     true,
+	}
+	if providers := c.managedMCPOAuth.ProviderIDs(); len(providers) > 0 {
+		resp["managedOAuthProviders"] = providers
 	}
 	// Audit drop counters make lossy-under-outage auditing visible to the
 	// console. Only counts and the static drop-reason category cross this
@@ -985,8 +1169,8 @@ func (c *ConsoleAPI) handleLogs(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		beforeID, parseErr := strconv.ParseInt(beforeIDRaw, 10, 64)
-		if parseErr != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid before_id header: must be an integer"})
+		if parseErr != nil || beforeID < 1 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid before_id header: must be a positive integer"})
 			return
 		}
 		cursorTS, cursorID = beforeTS, beforeID
@@ -1041,16 +1225,22 @@ func (c *ConsoleAPI) handleLogs(w http.ResponseWriter, r *http.Request) {
 	if len(out) > logsPageSize {
 		out = out[:logsPageSize] // keep newest-first order; the trimmed tail is the next page's cursor
 	}
-	if c.actorVerifier != nil {
-		for i := range out {
-			// Upstream errors can contain retained arguments or result excerpts.
-			// Shared activity summaries expose status; body reads use inspection.
-			if !actorOwnsCall(actor, out[i]) {
-				out[i].Error = ""
-			}
+	c.hideForeignCallErrors(actor, out)
+	writeJSON(w, http.StatusOK, out)
+}
+
+// hideForeignCallErrors clears the errors of other people's calls on a hosted
+// Engine. Upstream errors can contain retained arguments or result excerpts.
+// Shared activity summaries expose status; body reads use inspection.
+func (c *ConsoleAPI) hideForeignCallErrors(actor PlatformActor, calls []CallRecord) {
+	if c.actorVerifier == nil {
+		return
+	}
+	for i := range calls {
+		if !actorOwnsCall(actor, calls[i]) {
+			calls[i].Error = ""
 		}
 	}
-	writeJSON(w, http.StatusOK, out)
 }
 
 // --- flight recorder: call inspector + replay ---
@@ -1078,7 +1268,7 @@ func (c *ConsoleAPI) handleLogByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil {
+	if err != nil || id < 1 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid call id"})
 		return
 	}
@@ -1087,8 +1277,9 @@ func (c *ConsoleAPI) handleLogByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if hasGuardToken(rec.Guard, "flagged:injection") && rec.Result != "" {
-		rec.FlaggedSpans = findInjectionMatches(rec.Result)
+		rec.FlaggedSpans = findInjectionMatchesInRecordedPayload(rec.Result)
 	}
+	rec.Private = c.callRecordIsPrivate(rec)
 	writeJSON(w, http.StatusOK, rec)
 }
 
@@ -1108,7 +1299,7 @@ func (c *ConsoleAPI) handleLogReplay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil {
+	if err != nil || id < 1 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid call id"})
 		return
 	}
@@ -1121,10 +1312,25 @@ func (c *ConsoleAPI) handleLogReplay(w http.ResponseWriter, r *http.Request) {
 	}
 	// Existence and namespace checks up front: Replay folds "unknown id" into
 	// a generic error, while an ungranted record must remain undiscoverable.
-	if _, _, ok := c.visibleCallRecord(w, r, id); !ok {
+	original, actor, ok := c.visibleCallRecord(w, r, id)
+	if !ok {
 		return
 	}
-	rec, err := c.gw.Replay(r.Context(), id, req.Force)
+	// A replay skips approval gating, so replaying a call an approval stopped,
+	// or a tool that needs approval now, is itself an approval decision: it
+	// needs the authority to decide.
+	if approvalBlocked(original.Decision) || c.gw.approvalRequiredNow(r.Context(), original) {
+		account, found := c.store.Account(original.Account)
+		if !found || !c.canManageAccount(r.Context(), actor, account) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "only someone who can decide approvals for this connection can replay this call"})
+			return
+		}
+	}
+	replayCtx := r.Context()
+	if actor.UserID != "" {
+		replayCtx = withMemberCaller(replayCtx, memberCaller{subject: actor.UserID})
+	}
+	rec, err := c.gw.Replay(replayCtx, id, req.Force)
 	if err != nil {
 		if errors.Is(err, ErrReplayForceRequired) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
@@ -1133,6 +1339,7 @@ func (c *ConsoleAPI) handleLogReplay(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	rec.Private = c.callRecordIsPrivate(rec)
 	writeJSON(w, http.StatusOK, rec)
 }
 

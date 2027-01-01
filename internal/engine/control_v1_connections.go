@@ -557,7 +557,7 @@ func (c *ConsoleAPI) handleControlConnectionToken(w http.ResponseWriter, r *http
 		controlWire.writeFailure(w, controlConnectionDelegationForbidden())
 		return
 	}
-	updated, err := c.store.SetBearerToken(r.Context(), name, current.IncarnationID, request.Token, *request.Revision)
+	updated, err := c.store.SetBearerToken(r.Context(), name, current.IncarnationID, request.Token, actor.UserID, *request.Revision)
 	if failure := controlConnectionWriteFailure(err, "could not save connection token"); failure != nil {
 		controlWire.writeFailure(w, failure)
 		return

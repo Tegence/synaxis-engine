@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/mark3labs/mcp-go/server"
 )
 
 // parkAndGrant parks one save_issue call on connector "work", grants a
@@ -146,7 +150,7 @@ func TestAllowanceIsInertAfterItsBindingChanges(t *testing.T) {
 	if got := atomic.LoadInt32(saves); got != 1 {
 		t.Fatalf("stale allowance dispatched: saves=%d", got)
 	}
-	if g.allowanceLive(ctx, allowance) {
+	if g.allowanceState(ctx, allowance) != allowanceStateStale {
 		t.Fatal("allowance on a reused slug reported live")
 	}
 }
@@ -482,5 +486,220 @@ func TestAllowanceOnSharedGrantFollowsOwnerAndClientEpoch(t *testing.T) {
 	g.SetApprovalTimeout(80 * time.Millisecond)
 	if body := write(); !strings.Contains(body, "approval expired") || writes.Load() != 2 {
 		t.Fatalf("write after epoch rotation = %s writes=%d; want it parked", body, writes.Load())
+	}
+}
+
+func TestAlwaysAllowRefusesDeniedCallAndAcceptsPublicPrefix(t *testing.T) {
+	mux, store, gateway, key, now, _, _ := hostedNamespaceConsole(t)
+	ctx := context.Background()
+	if err := gateway.UpsertConnector(ctx, VirtualConnector{
+		Slug: "work", Label: "Work",
+		Tools:    map[string][]string{"team_notion": {"save"}},
+		Approval: map[string][]string{"team_notion": {"save"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	account, _ := store.Account("team_notion")
+	expires := time.Now().Add(time.Hour)
+	for _, id := range []string{"denied-call", "prefixed-call"} {
+		if err := store.LogPending(ctx, PendingCall{
+			ID: id, TS: time.Now(), ExpiresAt: &expires, Connector: "work", Account: "team_notion", Tool: "save",
+			Status: ApprovalPending, AccountIncarnationID: account.IncarnationID, AccountRevision: account.Revision,
+			ConnectionNamespaceID: account.ConnectionNamespaceID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := gateway.DecideWithMetadata(ctx, "denied-call", ApprovalDecision{Status: ApprovalDenied, Actor: "usr_operator"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Already-denied call must conflict and must NOT leave an active allowance behind.
+	r := hostedNamespaceRequest(t, mux, key, now, "usr_operator", "operator", http.MethodPost, "/api/approvals/denied-call/always-allow", "")
+	if r.Code != http.StatusConflict {
+		t.Fatalf("always-allow on denied call = %d %s, want 409", r.Code, r.Body)
+	}
+	if listed, _ := store.ApprovalAllowances(ctx); len(listed) != 0 {
+		t.Fatalf("denied call leaked standing allowance: %+v", listed)
+	}
+
+	// A refused grant leaves the call waiting instead of releasing it.
+	store.mu.Lock()
+	for i := range maxApprovalAllowances {
+		store.approvalAllowances = append(store.approvalAllowances, &ApprovalAllowance{ID: fmt.Sprintf("alw_fill_%d", i), Tool: fmt.Sprintf("tool_%d", i)})
+	}
+	store.mu.Unlock()
+	r = hostedNamespaceRequest(t, mux, key, now, "usr_operator", "operator", http.MethodPost, "/api/approvals/prefixed-call/always-allow", "")
+	if r.Code != http.StatusConflict {
+		t.Fatalf("always-allow at capacity = %d %s, want 409", r.Code, r.Body)
+	}
+	if waiting, _, _ := gateway.ApprovalByID(ctx, "prefixed-call"); waiting.Status != ApprovalPending {
+		t.Fatalf("call after refused grant = %q, want still pending", waiting.Status)
+	}
+	store.mu.Lock()
+	store.approvalAllowances = nil
+	store.mu.Unlock()
+
+	// prk_-prefixed pending call grants and approves cleanly.
+	r = hostedNamespaceRequest(t, mux, key, now, "usr_operator", "operator", http.MethodPost, "/api/approvals/prk_prefixed-call/always-allow", "")
+	if r.Code != http.StatusOK {
+		t.Fatalf("prk_ always-allow = %d %s, want 200", r.Code, r.Body)
+	}
+	if listed, _ := store.ApprovalAllowances(ctx); len(listed) != 1 {
+		t.Fatalf("expected 1 allowance after prk_ grant, got %d", len(listed))
+	}
+}
+
+// undecidableStore accepts everything except the decision itself.
+type undecidableStore struct{ *FileStore }
+
+func (undecidableStore) DecidePending(context.Context, string, ApprovalDecision) (PendingCall, error) {
+	return PendingCall{}, errors.New("database unavailable")
+}
+
+func TestAlwaysAllowTakesBackAllowanceWhenCallIsNotApproved(t *testing.T) {
+	mux, store, gateway, key, now, _, _ := hostedNamespaceConsole(t)
+	ctx := context.Background()
+	if err := gateway.UpsertConnector(ctx, VirtualConnector{
+		Slug: "work", Label: "Work",
+		Tools:    map[string][]string{"team_notion": {"save"}},
+		Approval: map[string][]string{"team_notion": {"save"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	account, _ := store.Account("team_notion")
+	expires := time.Now().Add(time.Hour)
+	if err := store.LogPending(ctx, PendingCall{
+		ID: "call", TS: time.Now(), ExpiresAt: &expires, Connector: "work", Account: "team_notion", Tool: "save",
+		Status: ApprovalPending, AccountIncarnationID: account.IncarnationID, AccountRevision: account.Revision,
+		ConnectionNamespaceID: account.ConnectionNamespaceID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gateway.store = undecidableStore{store}
+	r := hostedNamespaceRequest(t, mux, key, now, "usr_operator", "operator", http.MethodPost, "/api/approvals/call/always-allow", "")
+	if r.Code != http.StatusBadGateway {
+		t.Fatalf("always-allow with a failed decision = %d %s, want 502", r.Code, r.Body)
+	}
+	if listed, _ := store.ApprovalAllowances(ctx); len(listed) != 0 {
+		t.Fatalf("allowance survived a decision that was not recorded: %+v", listed)
+	}
+	if waiting, _, _ := store.ApprovalCall(ctx, "call"); waiting.Status != ApprovalPending {
+		t.Fatalf("call = %q, want still pending", waiting.Status)
+	}
+}
+
+func TestAllowanceLiveTracksGovernanceAndRevokedSharedGrants(t *testing.T) {
+	ctx := context.Background()
+	store, err := LoadFileStore(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetSubjectAllowed(ctx, "usr_owner", true); err != nil {
+		t.Fatal(err)
+	}
+	ns, err := store.CreateConnectionNamespace(ctx, ConnectionNamespace{
+		ID: "ns_personal", Slug: "owner-personal", Label: "Owner Personal", OwnerSubject: "usr_owner",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := Account{
+		Name: "pers_linear", Label: "Personal Linear", URL: "https://mcp.linear.example",
+		ConnectionScope: ConnectionScopePersonal, OwnerSubject: "usr_owner",
+		ConnectionNamespaceID: ns.ID, IncarnationID: "inc_1", Revision: 1,
+	}
+	if err := store.Upsert(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	a, _ = store.Account(a.Name)
+	g := NewGateway(store, server.NewMCPServer("test", "0.0.0", server.WithToolCapabilities(true)))
+	g.SetAudit(store)
+
+	// Direct client account (outside-write hold) must never receive an allowance.
+	directClient, err := store.CreateMCPClient(ctx, MCPClient{
+		ID: "mcp_direct", Slug: "direct-agent", Name: "Direct Agent", Kind: MCPClientKindWorkload,
+		Subject: "usr_owner", ConnectionIDs: []string{a.Name},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	directCall := PendingCall{
+		ID: "p-direct", Connector: directClient.Slug, Account: a.Name, Tool: "update_item", Status: ApprovalPending,
+		AccountIncarnationID: a.IncarnationID, AccountRevision: a.Revision, ConnectionNamespaceID: a.ConnectionNamespaceID,
+	}
+	if _, err := g.GrantAllowanceFromApproval(ctx, directCall, "local-admin", a.OwnerSubject); !errors.Is(err, ErrAllowanceNotEligible) {
+		t.Fatalf("direct outside-write allowance err = %v, want ErrAllowanceNotEligible", err)
+	}
+
+	// Shared grant allowance flips to live=false once the underlying grant is revoked.
+	client, err := store.CreateMCPClient(ctx, MCPClient{
+		ID: "mcp_shared", Slug: "shared-agent", Name: "Shared Agent", Kind: MCPClientKindWorkload,
+		Subject: "agt_shared",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, err := store.CreateConnectionGrant(ctx, ConnectionGrant{
+		ID: "cg_live", Name: "Writes", ConnectionID: a.Name,
+		IncarnationID: a.IncarnationID, SourceRevision: a.Revision, OwnerSubject: a.OwnerSubject,
+		CreatedBy: a.OwnerSubject, RecipientKind: "subject", RecipientRef: client.Subject,
+		RecipientSubjects: []string{client.Subject}, Tools: []string{"update_item"},
+		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour),
+		RequireWriteApproval: true,
+	}, accountPolicyPrecondition(a))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedCall := PendingCall{
+		ID: "p-shared", Connector: client.Slug, Account: a.Name, Tool: "update_item", Status: ApprovalPending,
+		AccountIncarnationID: a.IncarnationID, AccountRevision: a.Revision, ConnectionNamespaceID: a.ConnectionNamespaceID,
+	}
+	alw, err := g.GrantAllowanceFromApproval(ctx, sharedCall, "local-admin", a.OwnerSubject)
+	if err != nil {
+		t.Fatalf("grant shared allowance: %v", err)
+	}
+	if g.allowanceState(ctx, alw) != allowanceStateLive {
+		t.Fatal("active shared grant allowance reported not live")
+	}
+	// Turning on a workspace governance preset that requires approval also marks it inert.
+	governedOverrides := map[string]ToolOverride{
+		"update_item": {GovernancePreset: GovernancePresetHighRisk},
+	}
+	if _, err := store.UpdateAccountPolicy(ctx, a.Name, accountPolicyPrecondition(a), AccountPolicyMutation{
+		ToolOverrides: &governedOverrides,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if g.allowanceState(ctx, alw) != allowanceStatePaused {
+		t.Fatal("governed tool allowance is not reported paused")
+	}
+	a, _ = store.Account(a.Name)
+	emptyOverrides := map[string]ToolOverride{}
+	if _, err := store.UpdateAccountPolicy(ctx, a.Name, accountPolicyPrecondition(a), AccountPolicyMutation{
+		ToolOverrides: &emptyOverrides,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RevokeConnectionGrant(ctx, grant.ID, grant.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if g.allowanceState(ctx, alw) != allowanceStateStale {
+		t.Fatal("revoked shared grant allowance still reported live")
+	}
+
+	// Concurrent RevokeAllowance must emit at most one allowance_revoked audit row.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = g.RevokeAllowance(ctx, alw.ID, "local-admin", a.OwnerSubject)
+		}()
+	}
+	wg.Wait()
+	decisions := auditDecisions(t, store)
+	if n := containsDecision(decisions, allowanceDecisionRevoked); n != 1 {
+		t.Fatalf("concurrent revoke wrote %d audit rows, want 1 (%v)", n, decisions)
 	}
 }

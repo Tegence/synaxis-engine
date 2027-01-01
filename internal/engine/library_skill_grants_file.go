@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"time"
 )
@@ -60,21 +61,48 @@ func (s *FileStore) mutateSkillGrantsLocked(mutate func(*LibrarySkillGrant) (boo
 			changed[g.ID] = true
 		}
 	}
+	pruned := false
 	kept := s.librarySkillBindings[:0]
 	for _, b := range s.librarySkillBindings {
-		if b != nil && changed[b.SharedGrantID] && !s.skillBindingGrantAllowedLocked(*b) {
+		if b != nil && (changed[b.SharedGrantID] || b.SharedGrantID != "") && !s.skillBindingGrantAllowedLocked(*b) {
 			if _, err := s.bumpLibrarySkillBindingGenerationLocked(b.SkillID); err != nil {
 				rollback()
 				return err
 			}
+			pruned = true
 			continue
 		}
 		kept = append(kept, b)
 	}
 	s.librarySkillBindings = kept
+	if len(changed) == 0 && !pruned {
+		return nil
+	}
 	if err := s.saveLocked(); err != nil {
 		rollback()
 		return err
+	}
+	return nil
+}
+
+func (s *FileStore) pruneExpiredSkillGrantBindingsLocked(skillID string) error {
+	now := time.Now().UTC()
+	grants := s.skillGrantsLocked()
+	clients := s.skillClientsLocked()
+	pruned := false
+	kept := make([]*LibrarySkillBinding, 0, len(s.librarySkillBindings))
+	for _, b := range s.librarySkillBindings {
+		if b != nil && b.SkillID == skillID && b.SharedGrantID != "" && !skillBindingGrantAllowed(*b, grants, clients, now) {
+			if _, err := s.bumpLibrarySkillBindingGenerationLocked(b.SkillID); err != nil {
+				return err
+			}
+			pruned = true
+			continue
+		}
+		kept = append(kept, b)
+	}
+	if pruned {
+		s.librarySkillBindings = kept
 	}
 	return nil
 }
@@ -142,22 +170,78 @@ func (s *FileStore) memberSkillSharingLocked(r LibraryMemberSkillRequest) (Libra
 		return LibraryMemberSkillResponse{}, ErrLibrarySkillNotFound
 	}
 	out := LibraryMemberSkillResponse{Shares: []LibrarySkillGrant{}}
+	now := time.Now().UTC()
 	switch r.Operation {
 	case "share":
 		if s.librarySkillVersionLocked(r.SkillID, r.VersionID) == nil {
 			return out, ErrLibrarySkillVersionNotFound
 		}
+		if activeSkillGrantForRecipient(s.skillGrantsLocked(), r.SkillID, r.Subject, r.RecipientKind, r.RecipientRef, now) != nil {
+			return out, ErrLibrarySkillGrantExists
+		}
 		g, err := newMemberSkillGrant(r)
 		if err != nil {
 			return out, err
 		}
+		beforeBindings := copyLibrarySkillBindings(s.librarySkillBindings)
+		beforeGenerations := copyLibrarySkillBindingGenerations(s.librarySkillBindingGenerations)
 		s.librarySkillGrants = append(s.librarySkillGrants, &g)
+		if err := s.pruneExpiredSkillGrantBindingsLocked(r.SkillID); err != nil {
+			s.librarySkillGrants = s.librarySkillGrants[:len(s.librarySkillGrants)-1]
+			s.librarySkillBindings = beforeBindings
+			s.librarySkillBindingGenerations = beforeGenerations
+			return out, err
+		}
 		if err := s.saveLocked(); err != nil {
 			s.librarySkillGrants = s.librarySkillGrants[:len(s.librarySkillGrants)-1]
+			s.librarySkillBindings = beforeBindings
+			s.librarySkillBindingGenerations = beforeGenerations
 			return out, err
 		}
 		c := copyLibrarySkillGrant(g)
 		out.Share = &c
+	case "update-share":
+		if r.VersionID != "" && s.librarySkillVersionLocked(r.SkillID, r.VersionID) == nil {
+			return out, ErrLibrarySkillVersionNotFound
+		}
+		if r.ExpiresAt != nil && !r.ExpiresAt.After(now) {
+			return out, errors.New("share expiry must be in the future")
+		}
+		found := false
+		err := s.mutateSkillGrantsLocked(func(g *LibrarySkillGrant) (bool, error) {
+			if g.ID != r.GrantID || g.SkillID != r.SkillID || g.OwnerSubject != r.Subject {
+				return false, nil
+			}
+			found = true
+			if g.Revision != r.Revision {
+				return false, ErrLibraryMemberSkillConflict
+			}
+			if !skillGrantActive(*g, now) {
+				return false, ErrLibraryMemberSkillConflict
+			}
+			versionChanged := r.VersionID != "" && r.VersionID != g.VersionID
+			expiryCleared := r.ClearExpiry && g.ExpiresAt != nil
+			expirySet := r.ExpiresAt != nil && (g.ExpiresAt == nil || !g.ExpiresAt.Equal(r.ExpiresAt.UTC()))
+			if !versionChanged && !expiryCleared && !expirySet {
+				return false, nil
+			}
+			if versionChanged {
+				g.VersionID = r.VersionID
+			}
+			if expiryCleared {
+				g.ExpiresAt = nil
+			} else if expirySet {
+				v := r.ExpiresAt.UTC()
+				g.ExpiresAt = &v
+			}
+			return true, nil
+		})
+		if err != nil {
+			return out, err
+		}
+		if !found {
+			return out, ErrLibrarySkillGrantNotFound
+		}
 	case "revoke-share":
 		found := false
 		err := s.mutateSkillGrantsLocked(func(g *LibrarySkillGrant) (bool, error) {
@@ -168,10 +252,10 @@ func (s *FileStore) memberSkillSharingLocked(r LibraryMemberSkillRequest) (Libra
 			if g.Revision != r.Revision {
 				return false, ErrLibraryMemberSkillConflict
 			}
-			if g.RevokedAt == nil {
-				now := time.Now().UTC()
-				g.RevokedAt = &now
+			if g.RevokedAt != nil {
+				return false, nil
 			}
+			g.RevokedAt = &now
 			return true, nil
 		})
 		if err != nil {

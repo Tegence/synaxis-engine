@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // --- virtual connectors: curated tool subsets served at /mcp/{slug} ---
@@ -16,12 +17,14 @@ import (
 // its public MCP URL and exposure stats (tool count + tool-definition bytes
 // vs. the full aggregated set — the token-savings story).
 type connectorDTO struct {
-	Slug     string              `json:"slug"`
-	Label    string              `json:"label"`
-	URL      string              `json:"url"`
-	Tools    map[string][]string `json:"tools"`
-	Approval map[string][]string `json:"approval"` // account -> BARE tools gated on human approval (⊆ tools)
-	Record   bool                `json:"record"`   // flight recorder: capture call payloads on this endpoint
+	Slug       string              `json:"slug"`
+	Label      string              `json:"label"`
+	URL        string              `json:"url"`
+	Generation string              `json:"generation"`
+	Revision   int64               `json:"revision"`
+	Tools      map[string][]string `json:"tools"`
+	Approval   map[string][]string `json:"approval"` // account -> BARE tools gated on human approval (⊆ tools)
+	Record     bool                `json:"record"`   // flight recorder: capture call payloads on this endpoint
 	// Response guardrails (connector-only; the raw /mcp endpoint has none).
 	MaxResultBytes       int      `json:"maxResultBytes"` // cap on result TEXT bytes; 0 = off
 	Redact               []string `json:"redact"`         // RE2 patterns replaced with "[redacted]" in result text
@@ -35,7 +38,7 @@ type connectorDTO struct {
 // connectorDTO renders vc with its stats from stats, the request's one
 // snapshot of the shared tool surface (see endpointStatsSnapshot).
 func (c *ConsoleAPI) connectorDTO(vc VirtualConnector, stats *endpointStatsSnapshot) connectorDTO {
-	d := connectorDTO{Slug: vc.Slug, Label: vc.Label, URL: c.selfURL + "/mcp/" + vc.Slug, Tools: vc.Tools, Approval: vc.Approval, Record: vc.Record,
+	d := connectorDTO{Slug: vc.Slug, Label: vc.Label, URL: c.selfURL + "/mcp/" + vc.Slug, Generation: vc.Epoch, Revision: connectorRevision(vc), Tools: vc.Tools, Approval: vc.Approval, Record: vc.Record,
 		MaxResultBytes: vc.MaxResultBytes, Redact: vc.Redact, DisableInjectionScan: vc.DisableInjectionScan}
 	if d.Tools == nil {
 		d.Tools = map[string][]string{}
@@ -129,16 +132,173 @@ func validateMaxResultBytes(n int) (string, bool) {
 	return "", true
 }
 
-// validateRedact is the validation gate for redact patterns: every pattern
-// must compile as RE2 here, at create/update time, so the gateway's
-// compileGuards never has to fail a connector rebuild over a bad pattern.
-func validateRedact(patterns []string) (string, bool) {
+const (
+	maxEndpointLabelRunes = 120
+	maxEndpointSlugBytes  = 64
+	maxRedactPatterns     = 64
+	maxRedactPatternBytes = 512
+)
+
+func validateEndpointLabel(raw string) (string, error) {
+	label := strings.TrimSpace(raw)
+	if label == "" {
+		return "", errors.New("label is required")
+	}
+	if utf8.RuneCountInString(label) > maxEndpointLabelRunes {
+		return "", errors.New("label must be at most " + strconv.Itoa(maxEndpointLabelRunes) + " characters")
+	}
+	if hasDisallowedSingleLineRunes(label) {
+		return "", errors.New("label must be one line without control or hidden formatting characters")
+	}
+	return label, nil
+}
+
+func clampSlug(slug string, maxBytes int) string {
+	if len(slug) <= maxBytes {
+		return slug
+	}
+	return strings.TrimRight(slug[:maxBytes], "_")
+}
+
+func resolveEndpointSlug(explicitSlug, label string) (string, string, bool) {
+	if strings.TrimSpace(explicitSlug) != "" {
+		slug := slugify(explicitSlug)
+		if slug == "" {
+			return "", "slug must contain letters or numbers", false
+		}
+		if len(slug) > maxEndpointSlugBytes {
+			return "", "slug must be at most " + strconv.Itoa(maxEndpointSlugBytes) + " characters", false
+		}
+		if reservedEndpointSlugs[slug] {
+			return "", "that slug is reserved", false
+		}
+		return slug, "", true
+	}
+	slug := clampSlug(slugify(label), maxEndpointSlugBytes)
+	if slug == "" {
+		return "", "slug must contain letters or numbers", false
+	}
+	if reservedEndpointSlugs[slug] {
+		return "", "that slug is reserved", false
+	}
+	return slug, "", true
+}
+
+func normalizeConnectorToolMap(m map[string][]string) (map[string][]string, string, bool) {
+	out := make(map[string][]string, len(m))
+	for acct, rawTools := range m {
+		seen := make(map[string]struct{}, len(rawTools))
+		var kept []string
+		for _, raw := range rawTools {
+			name := strings.TrimSpace(raw)
+			if name == "" {
+				return nil, "tool names must not be empty", false
+			}
+			if hasDisallowedSingleLineRunes(name) {
+				return nil, "tool name must be one line without control or hidden formatting characters", false
+			}
+			if _, exists := seen[name]; exists {
+				continue
+			}
+			seen[name] = struct{}{}
+			kept = append(kept, name)
+		}
+		if len(kept) > 0 {
+			out[acct] = kept
+		}
+	}
+	return out, "", true
+}
+
+func normalizeRedact(patterns []string) []string {
+	if len(patterns) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]struct{}, len(patterns))
+	out := make([]string, 0, len(patterns))
 	for _, p := range patterns {
+		if _, exists := seen[p]; exists {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	return out
+}
+
+// validateRedact is the validation gate for redact patterns: every pattern
+// must be non-empty, bounded, and compile as RE2 here, at create/update time,
+// so the gateway's compileGuards never has to fail a connector rebuild over a
+// bad pattern.
+func validateRedact(patterns []string) (string, bool) {
+	if len(patterns) > maxRedactPatterns {
+		return "too many redact patterns (max " + strconv.Itoa(maxRedactPatterns) + ")", false
+	}
+	for _, p := range patterns {
+		if strings.TrimSpace(p) == "" {
+			return "redact patterns must not be empty", false
+		}
+		if len(p) > maxRedactPatternBytes {
+			return "redact pattern exceeds " + strconv.Itoa(maxRedactPatternBytes) + " bytes", false
+		}
+		if hasDisallowedSingleLineRunes(p) {
+			return "redact pattern must be one line without control or hidden formatting characters", false
+		}
 		if _, err := regexp.Compile(p); err != nil {
 			return "invalid redact pattern " + strconv.Quote(p) + ": " + err.Error(), false
 		}
 	}
 	return "", true
+}
+
+// writeConnectorChanged marks the one 409 that reloading the endpoint resolves.
+func writeConnectorChanged(w http.ResponseWriter, message string) {
+	writeJSON(w, http.StatusConflict, map[string]string{"error": message, "code": "connector_changed"})
+}
+
+func writeConnectorMutationError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrConnectorRevision), errors.Is(err, ErrEndpointGeneration):
+		writeConnectorChanged(w, err.Error())
+	case errors.Is(err, ErrConnectorExists),
+		errors.Is(err, ErrEndpointCollision),
+		errors.Is(err, ErrPersonalAccountExposure),
+		errors.Is(err, ErrCallerDelegatedAccountExposure):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+	case errors.Is(err, ErrConnectorNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+	case errors.Is(err, ErrAccountNotFound):
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	default:
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+	}
+}
+
+func optionalConnectorPrecondition(w http.ResponseWriter, current VirtualConnector, generation *string, revision *int64) (*ConnectorPrecondition, bool) {
+	if generation == nil && revision == nil {
+		return nil, true
+	}
+	if revision == nil || *revision < 1 {
+		writeConnectorChanged(w, "connector generation and revision precondition required")
+		return nil, false
+	}
+	gen := ""
+	if generation != nil {
+		gen = *generation
+	}
+	if current.Epoch != "" && gen == "" {
+		writeConnectorChanged(w, "connector generation and revision precondition required")
+		return nil, false
+	}
+	return &ConnectorPrecondition{Generation: gen, Revision: *revision}, true
+}
+
+func requiredConnectorPrecondition(w http.ResponseWriter, current VirtualConnector, generation string, revision int64) (ConnectorPrecondition, bool) {
+	if revision < 1 || (current.Epoch != "" && generation == "") {
+		writeConnectorChanged(w, "connector generation and revision precondition required")
+		return ConnectorPrecondition{}, false
+	}
+	return ConnectorPrecondition{Generation: generation, Revision: revision}, true
 }
 
 func (c *ConsoleAPI) handleConnectors(w http.ResponseWriter, r *http.Request) {
@@ -176,28 +336,35 @@ func (c *ConsoleAPI) handleConnectors(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 			return
 		}
-		label := strings.TrimSpace(req.Label)
-		if label == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "label is required"})
+		label, err := validateEndpointLabel(req.Label)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		slug := slugify(req.Slug)
-		if slug == "" {
-			slug = slugify(label)
-		}
-		if slug == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "slug must contain letters or numbers"})
-			return
-		}
-		if reservedEndpointSlugs[slug] {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "that slug is reserved"})
+		slug, msg, ok := resolveEndpointSlug(req.Slug, label)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
 			return
 		}
 		if msg, ok := c.validateConnectorTools(req.Tools); !ok {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
 			return
 		}
-		if msg, ok := validateApproval(req.Approval, req.Tools); !ok {
+		if msg, ok := c.validateConnectorTools(req.Approval); !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
+			return
+		}
+		tools, msg, ok := normalizeConnectorToolMap(req.Tools)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
+			return
+		}
+		approval, msg, ok := normalizeConnectorToolMap(req.Approval)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
+			return
+		}
+		if msg, ok := validateApproval(approval, tools); !ok {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
 			return
 		}
@@ -209,6 +376,7 @@ func (c *ConsoleAPI) handleConnectors(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
 			return
 		}
+		redact := normalizeRedact(req.Redact)
 		if _, exists := c.connStore.VirtualConnector(r.Context(), slug); exists {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "connector " + strconv.Quote(slug) + " already exists"})
 			return
@@ -219,23 +387,17 @@ func (c *ConsoleAPI) handleConnectors(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if req.Tools == nil {
-			req.Tools = map[string][]string{}
-		}
-		vc := VirtualConnector{Slug: slug, Label: label, Tools: req.Tools, Approval: req.Approval, Record: req.Record,
-			MaxResultBytes: req.MaxResultBytes, Redact: req.Redact, DisableInjectionScan: req.DisableInjectionScan}
+		vc := VirtualConnector{Slug: slug, Label: label, Tools: tools, Approval: approval, Record: req.Record,
+			MaxResultBytes: req.MaxResultBytes, Redact: redact, DisableInjectionScan: req.DisableInjectionScan}
 		if c.refuseCallerDelegatedConnectorPolicy(w, r, vc.Tools, vc.Approval) { // exact-grant-only accounts
 			return
 		}
-		if err := c.gw.UpsertConnector(r.Context(), vc); err != nil {
-			if errors.Is(err, ErrEndpointCollision) {
-				writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
-				return
-			}
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		created, err := c.gw.CreateConnector(r.Context(), vc)
+		if err != nil {
+			writeConnectorMutationError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusCreated, c.connectorDTO(vc, c.gw.endpointStats()))
+		writeJSON(w, http.StatusCreated, c.connectorDTO(created, c.gw.endpointStats()))
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
@@ -250,6 +412,13 @@ func (c *ConsoleAPI) handleConnectorBySlug(w http.ResponseWriter, r *http.Reques
 	}
 	slug := r.PathValue("slug")
 	switch r.Method {
+	case http.MethodGet:
+		vc, ok := c.connStore.VirtualConnector(r.Context(), slug)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+			return
+		}
+		writeJSON(w, http.StatusOK, c.connectorDTO(vc, c.gw.endpointStats()))
 	case http.MethodPut:
 		vc, ok := c.connStore.VirtualConnector(r.Context(), slug)
 		if !ok {
@@ -264,37 +433,66 @@ func (c *ConsoleAPI) handleConnectorBySlug(w http.ResponseWriter, r *http.Reques
 			MaxResultBytes       *int                 `json:"maxResultBytes"`
 			Redact               *[]string            `json:"redact"`
 			DisableInjectionScan *bool                `json:"disableInjectionScan"`
+			Generation           *string              `json:"generation"`
+			Revision             *int64               `json:"revision"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 			return
 		}
+		precondition, ok := optionalConnectorPrecondition(w, vc, req.Generation, req.Revision)
+		if !ok {
+			return
+		}
+		if precondition == nil {
+			// The request is merged onto the row just read, so it may only
+			// replace that row.
+			precondition = &ConnectorPrecondition{Generation: vc.Epoch, Revision: connectorRevision(vc)}
+		}
+		if !connectorPreconditionMatches(vc, *precondition) {
+			if vc.Epoch != precondition.Generation {
+				writeConnectorMutationError(w, ErrEndpointGeneration)
+			} else {
+				writeConnectorMutationError(w, ErrConnectorRevision)
+			}
+			return
+		}
 		if req.Label != nil {
-			l := strings.TrimSpace(*req.Label)
-			if l == "" {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "label cannot be empty"})
+			l, err := validateEndpointLabel(*req.Label)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
 			vc.Label = l
 		}
 		if req.Tools != nil {
-			tools := *req.Tools
-			if msg, ok := c.validateConnectorTools(tools); !ok {
+			if msg, ok := c.validateConnectorTools(*req.Tools); !ok {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
 				return
 			}
-			if tools == nil {
-				tools = map[string][]string{}
+			tools, msg, ok := normalizeConnectorToolMap(*req.Tools)
+			if !ok {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
+				return
 			}
 			vc.Tools = tools
 		}
 		if req.Approval != nil {
-			// Explicit approval map: must be ⊆ the (possibly just-updated) tools.
-			if msg, ok := validateApproval(*req.Approval, vc.Tools); !ok {
+			if msg, ok := c.validateConnectorTools(*req.Approval); !ok {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
 				return
 			}
-			vc.Approval = *req.Approval
+			approval, msg, ok := normalizeConnectorToolMap(*req.Approval)
+			if !ok {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
+				return
+			}
+			// Explicit approval map: must be ⊆ the (possibly just-updated) tools.
+			if msg, ok := validateApproval(approval, vc.Tools); !ok {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
+				return
+			}
+			vc.Approval = approval
 		} else if req.Tools != nil {
 			// Tools narrowed without resubmitting approval: prune the stored
 			// approval map so the ⊆ invariant holds.
@@ -315,7 +513,7 @@ func (c *ConsoleAPI) handleConnectorBySlug(w http.ResponseWriter, r *http.Reques
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
 				return
 			}
-			vc.Redact = *req.Redact
+			vc.Redact = normalizeRedact(*req.Redact)
 		}
 		if req.DisableInjectionScan != nil {
 			vc.DisableInjectionScan = *req.DisableInjectionScan
@@ -323,26 +521,87 @@ func (c *ConsoleAPI) handleConnectorBySlug(w http.ResponseWriter, r *http.Reques
 		if c.refuseCallerDelegatedConnectorPolicy(w, r, vc.Tools, vc.Approval) { // exact-grant-only accounts
 			return
 		}
-		// Through the gateway, not the store: persists AND rebuilds the live
-		// /mcp/{slug} server so the change is visible immediately.
-		if err := c.gw.UpsertConnector(r.Context(), vc); err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		// Through the gateway, not the store: updates existing row atomically
+		// (never resurrecting a concurrently deleted slug) AND rebuilds the
+		// live /mcp/{slug} server immediately.
+		updated, err := c.gw.UpdateConnector(r.Context(), vc, precondition)
+		if err != nil {
+			writeConnectorMutationError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, c.connectorDTO(vc, c.gw.endpointStats()))
+		writeJSON(w, http.StatusOK, c.connectorDTO(updated, c.gw.endpointStats()))
 	case http.MethodDelete:
-		if _, ok := c.connStore.VirtualConnector(r.Context(), slug); !ok {
+		current, ok := c.connStore.VirtualConnector(r.Context(), slug)
+		if !ok {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 			return
 		}
-		if err := c.gw.DeleteConnector(r.Context(), slug); err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		var req struct {
+			Generation *string `json:"generation"`
+			Revision   *int64  `json:"revision"`
+		}
+		if r.Body != nil {
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+				return
+			}
+		}
+		precondition, ok := optionalConnectorPrecondition(w, current, req.Generation, req.Revision)
+		if !ok {
+			return
+		}
+		var err error
+		if precondition != nil {
+			err = c.gw.DeleteConnectorWithPrecondition(r.Context(), slug, *precondition)
+		} else {
+			err = c.gw.DeleteConnector(r.Context(), slug)
+		}
+		if err != nil {
+			writeConnectorMutationError(w, err)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
+}
+
+func (c *ConsoleAPI) handleConnectorRotateTokens(w http.ResponseWriter, r *http.Request) {
+	if _, ok := c.requireConnectionNamespaceAdministrator(w, r); !ok {
+		return
+	}
+	if !c.connectorsSupported(w) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	slug := r.PathValue("slug")
+	current, ok := c.connStore.VirtualConnector(r.Context(), slug)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	var req ConnectorPrecondition
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		if errors.Is(err, io.EOF) {
+			requiredConnectorPrecondition(w, current, "", 0)
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	precondition, ok := requiredConnectorPrecondition(w, current, req.Generation, req.Revision)
+	if !ok {
+		return
+	}
+	updated, err := c.gw.RotateConnectorTokens(r.Context(), slug, precondition)
+	if err != nil {
+		writeConnectorMutationError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, c.connectorDTO(updated, c.gw.endpointStats()))
 }
 
 // --- endpoint bundles: reusable provider-agnostic account collections ---
@@ -353,14 +612,16 @@ func (c *ConsoleAPI) handleConnectorBySlug(w http.ResponseWriter, r *http.Reques
 // drift between route families.
 
 type namespaceDTO struct {
-	Slug         string   `json:"slug"`
-	Label        string   `json:"label"`
-	URL          string   `json:"url"`
-	Members      []string `json:"members"`
-	Generation   string   `json:"generation"`
-	Revision     int64    `json:"revision"`
-	ExposedTools int      `json:"exposedTools"`
-	TotalTools   int      `json:"totalTools"`
+	Slug       string   `json:"slug"`
+	Label      string   `json:"label"`
+	URL        string   `json:"url"`
+	Members    []string `json:"members"`
+	Generation string   `json:"generation"`
+	Revision   int64    `json:"revision"`
+	// TokenRotation tells Web this Engine has the rotate-tokens route.
+	TokenRotation bool `json:"tokenRotation"`
+	ExposedTools  int  `json:"exposedTools"`
+	TotalTools    int  `json:"totalTools"`
 }
 
 // namespaceDTO renders ns with its tool counts from stats, the request's one
@@ -373,7 +634,7 @@ func (c *ConsoleAPI) namespaceDTO(ns Namespace, stats *endpointStatsSnapshot) na
 	}
 	dto := namespaceDTO{
 		Slug: ns.Slug, Label: ns.Label, URL: c.selfURL + "/mcp/" + ns.Slug,
-		Members: members, Generation: ns.Epoch, Revision: ns.Revision,
+		Members: members, Generation: ns.Epoch, Revision: ns.Revision, TokenRotation: true,
 	}
 	dto.ExposedTools, dto.TotalTools = stats.namespaceCounts(ns)
 	return dto
@@ -398,8 +659,12 @@ func (c *ConsoleAPI) validateNamespaceAccounts(accounts []string) (string, bool)
 
 func writeNamespaceMutationError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, ErrNamespaceExists), errors.Is(err, ErrNamespaceRevision),
-		errors.Is(err, ErrEndpointCollision), errors.Is(err, ErrEndpointGeneration):
+	case errors.Is(err, ErrNamespaceRevision), errors.Is(err, ErrEndpointGeneration):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "endpoint_changed"})
+	case errors.Is(err, ErrNamespaceExists),
+		errors.Is(err, ErrEndpointCollision),
+		errors.Is(err, ErrPersonalAccountExposure),
+		errors.Is(err, ErrCallerDelegatedAccountExposure):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 	case errors.Is(err, ErrNamespaceNotFound):
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
@@ -415,6 +680,7 @@ func namespacePrecondition(w http.ResponseWriter, generation string, revision in
 	if precondition.Generation == "" || precondition.Revision < 1 {
 		writeJSON(w, http.StatusConflict, map[string]string{
 			"error": "namespace generation and revision precondition required",
+			"code":  "endpoint_changed",
 		})
 		return NamespacePrecondition{}, false
 	}
@@ -451,21 +717,14 @@ func (c *ConsoleAPI) handleNamespaces(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 			return
 		}
-		label := strings.TrimSpace(req.Label)
-		if label == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "label is required"})
+		label, err := validateEndpointLabel(req.Label)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		slug := slugify(req.Slug)
-		if slug == "" {
-			slug = slugify(label)
-		}
-		if slug == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "slug must contain letters or numbers"})
-			return
-		}
-		if reservedEndpointSlugs[slug] {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "that slug is reserved"})
+		slug, msg, ok := resolveEndpointSlug(req.Slug, label)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
 			return
 		}
 		if msg, ok := c.validateNamespaceAccounts(req.Members); !ok {
@@ -526,11 +785,12 @@ func (c *ConsoleAPI) handleNamespaceBySlug(w http.ResponseWriter, r *http.Reques
 		}
 		label := current.Label
 		if req.Label != nil {
-			label = strings.TrimSpace(*req.Label)
-			if label == "" {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "label cannot be empty"})
+			validated, err := validateEndpointLabel(*req.Label)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
+			label = validated
 		}
 		members := current.Accounts
 		if req.Members != nil {
@@ -576,6 +836,48 @@ func (c *ConsoleAPI) handleNamespaceBySlug(w http.ResponseWriter, r *http.Reques
 	}
 }
 
+func (c *ConsoleAPI) handleNamespaceRotateTokens(w http.ResponseWriter, r *http.Request) {
+	if _, ok := c.requireConnectionNamespaceAdministrator(w, r); !ok {
+		return
+	}
+	if !c.namespacesSupported(w) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	slug := r.PathValue("slug")
+	current, ok := c.nsStore.Namespace(r.Context(), slug)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "namespace not found"})
+		return
+	}
+	var req NamespacePrecondition
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		if errors.Is(err, io.EOF) {
+			namespacePrecondition(w, "", 0)
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	precondition, ok := namespacePrecondition(w, req.Generation, req.Revision)
+	if !ok {
+		return
+	}
+	if !namespacePreconditionMatches(current, precondition) {
+		writeNamespaceMutationError(w, ErrNamespaceRevision)
+		return
+	}
+	updated, err := c.gw.RotateNamespaceTokens(r.Context(), slug, precondition)
+	if err != nil {
+		writeNamespaceMutationError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, c.namespaceDTO(updated, c.gw.endpointStats()))
+}
+
 func (c *ConsoleAPI) handleNamespaceAccount(w http.ResponseWriter, r *http.Request) {
 	if _, ok := c.requireConnectionNamespaceAdministrator(w, r); !ok {
 		return
@@ -610,9 +912,11 @@ func (c *ConsoleAPI) handleNamespaceAccount(w http.ResponseWriter, r *http.Reque
 		writeNamespaceMutationError(w, ErrNamespaceRevision)
 		return
 	}
-	if _, ok := c.store.Account(account); !ok {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown account " + strconv.Quote(account)})
-		return
+	if r.Method == http.MethodPut {
+		if _, ok := c.store.Account(account); !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown account " + strconv.Quote(account)})
+			return
+		}
 	}
 	var (
 		ns  Namespace

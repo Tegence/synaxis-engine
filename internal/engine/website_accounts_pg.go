@@ -106,6 +106,9 @@ func (s *PgStore) commitWebsiteSignIn(ctx context.Context, initial BrowserSignIn
 	var raw, owner string
 	var storedRevision int64
 	if err = tx.QueryRow(ctx, `SELECT owner_subject,revision,payload FROM narthex_website_sign_ins WHERE id=$1 FOR UPDATE`, initial.ID).Scan(&owner, &storedRevision, &raw); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return LinkedAccountRecord{}, errBrowserRevision
+		}
 		return LinkedAccountRecord{}, err
 	}
 	f, err := s.decodeBrowserFlow(raw, initial.ID, owner, storedRevision)

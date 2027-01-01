@@ -39,6 +39,13 @@ func TestRegisterRejectsUnsafeOrAmbiguousRedirectURIs(t *testing.T) {
 		"https://app.example/call\nback",
 		"https://app.example/callback%0aheader",
 		strings.Repeat("a", 2049),
+		"ms-msdt:/id",
+		"intent://scan/#Intent;end",
+		"vbscript:/x",
+		"cursors://callback",
+		"com.example.app:callback",
+		"com.example.app://user@host/callback",
+		"com..app:/callback",
 	}
 	for _, redirect := range unsafe {
 		t.Run(redirect[:min(len(redirect), 40)], func(t *testing.T) {
@@ -77,13 +84,18 @@ func TestRegisterRejectsUnsafeOrAmbiguousRedirectURIs(t *testing.T) {
 	})
 }
 
-func TestRegisterAllowsHTTPSAndLoopbackHTTPRedirects(t *testing.T) {
+func TestRegisterAllowsHTTPSLoopbackAndAppSchemeRedirects(t *testing.T) {
 	server := New("https://engine.example", "pw", "secret")
 	redirects := []string{
 		"https://app.example/oauth/callback?source=mcp",
 		"http://localhost:3000/callback",
 		"http://127.0.0.1:4567/callback",
 		"http://[::1]:4567/callback",
+		// What Cursor registers, in one request.
+		"cursor://anysphere.cursor-mcp/oauth/callback",
+		"https://www.cursor.com/agents/mcp/oauth/callback",
+		"http://localhost:8787/callback",
+		"com.example.app:/oauth/callback",
 	}
 	rec := registerClient(t, server, redirects)
 	if rec.Code != http.StatusCreated {

@@ -119,6 +119,7 @@ func (s *PgStore) ensureInstanceCoordinationSchema(ctx context.Context) error {
 }
 
 var _ EngineLeaseStore = (*PgStore)(nil)
+var _ PendingConnectCleaner = (*PgStore)(nil)
 var _ PendingConnectStore = (*PgStore)(nil)
 var _ projectionVersionStore = (*PgStore)(nil)
 
@@ -194,6 +195,42 @@ func (s *PgStore) TakePendingConnect(ctx context.Context, stateHash string) ([]b
 	return []byte(plain), true, nil
 }
 
+func (s *PgStore) DeletePendingConnectsWhere(ctx context.Context, match func(payload []byte) bool) (int, error) {
+	if match == nil {
+		return 0, nil
+	}
+	rows, err := s.pool.Query(ctx, `SELECT state_hash, payload FROM narthex_upstream_oauth_connects WHERE expires_at > now()`)
+	if err != nil {
+		return 0, err
+	}
+	var toDelete []string
+	for rows.Next() {
+		var stateHash, sealed string
+		if err := rows.Scan(&stateHash, &sealed); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		plain, err := s.dec(sealed)
+		if err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("open pending connect: %w", err)
+		}
+		if match([]byte(plain)) {
+			toDelete = append(toDelete, stateHash)
+		}
+	}
+	rowsErr := rows.Err()
+	rows.Close()
+	if rowsErr != nil {
+		return 0, rowsErr
+	}
+	if len(toDelete) == 0 {
+		return 0, nil
+	}
+	tag, err := s.pool.Exec(ctx, `DELETE FROM narthex_upstream_oauth_connects WHERE state_hash = ANY($1)`, toDelete)
+	return int(tag.RowsAffected()), err
+}
+
 // encryptAccountSecretsInPlace is EncryptExisting's account pass. It seals
 // only the four secret columns, re-reading each row under FOR UPDATE, and
 // writes nothing when they are already sealed. A whole-row rewrite from an
@@ -240,7 +277,7 @@ func (s *PgStore) encryptAccountSecretsRow(ctx context.Context, name string) err
 	sealed := cols
 	changed := false
 	for i, v := range cols {
-		if sealed[i], err = s.enc(v); err != nil {
+		if sealed[i], err = s.ensureEnc(v); err != nil {
 			return err
 		}
 		changed = changed || sealed[i] != v

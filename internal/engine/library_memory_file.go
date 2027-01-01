@@ -61,13 +61,25 @@ func (s *FileStore) validateLibraryMemoryEvidenceLocked(version LibraryMemoryVer
 	return nil
 }
 
-func (s *FileStore) LibraryConsoleMemoryPage(_ context.Context, cursor LibraryConsolePageCursor, limit int) (LibraryConsoleMemoryPage, error) {
+func (s *FileStore) LibraryConsoleMemoryPage(ctx context.Context, cursor LibraryConsolePageCursor, limit int) (LibraryConsoleMemoryPage, error) {
+	return s.LibraryConsoleFilteredMemoryPage(ctx, cursor, limit, LibraryMemoryFilterAll, time.Now().UTC())
+}
+
+func (s *FileStore) LibraryConsoleFilteredMemoryPage(_ context.Context, cursor LibraryConsolePageCursor, limit int, filter LibraryMemoryListFilter, now time.Time) (LibraryConsoleMemoryPage, error) {
 	if err := validateLibraryConsolePageCursor(cursor); err != nil {
 		return LibraryConsoleMemoryPage{}, err
 	}
 	limit, err := normalizeLibraryConsolePageLimit(limit)
 	if err != nil {
 		return LibraryConsoleMemoryPage{}, err
+	}
+	if !validLibraryMemoryListFilter(filter) {
+		return LibraryConsoleMemoryPage{}, errors.New("invalid library memory filter")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -77,9 +89,16 @@ func (s *FileStore) LibraryConsoleMemoryPage(_ context.Context, cursor LibraryCo
 		}
 		return left.ID > right.ID
 	}
+	reviewCount := 0
 	out := make([]LibraryMemory, 0, min(len(s.libraryMemories), limit+1))
 	for _, memory := range s.libraryMemories {
 		if memory == nil {
+			continue
+		}
+		if libraryMemoryNeedsReview(*memory, now) {
+			reviewCount++
+		}
+		if !libraryMemoryMatchesFilter(*memory, filter, now) {
 			continue
 		}
 		if !cursor.Timestamp.IsZero() && (memory.UpdatedAt.After(cursor.Timestamp) || (memory.UpdatedAt.Equal(cursor.Timestamp) && memory.ID >= cursor.ID)) {
@@ -104,7 +123,7 @@ func (s *FileStore) LibraryConsoleMemoryPage(_ context.Context, cursor LibraryCo
 	sort.Slice(out, func(i, j int) bool {
 		return comesBefore(out[i], out[j])
 	})
-	page := LibraryConsoleMemoryPage{Memories: out}
+	page := LibraryConsoleMemoryPage{Memories: out, ReviewCount: reviewCount}
 	if len(page.Memories) > limit {
 		last := page.Memories[limit-1]
 		page.NextCursor = LibraryConsolePageCursor{Timestamp: last.UpdatedAt, ID: last.ID}
@@ -112,13 +131,53 @@ func (s *FileStore) LibraryConsoleMemoryPage(_ context.Context, cursor LibraryCo
 	}
 	// Match PgStore's privacy/resource boundary: inspect authored content only
 	// for the bounded rows that will actually leave this page.
+	page.Contents = make(map[string]string, len(page.Memories))
 	for index := range page.Memories {
 		item := &page.Memories[index]
 		if version := s.libraryMemoryVersionLocked(item.ID, item.CurrentVersionID); version != nil && version.Digest == item.CurrentVersionDigest {
 			item.Preview = libraryMemoryPreview(version.Content)
+			page.Contents[item.ID] = version.Content
 		}
 	}
 	return page, nil
+}
+
+func (s *FileStore) LibraryMemoryActiveForSurface(_ context.Context, agentSurfaceID string, limit int, now time.Time) (LibraryMemoryActiveSet, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	active := make([]*LibraryMemory, 0)
+	for _, memory := range s.libraryMemories {
+		if memory != nil && memory.AgentSurfaceID == agentSurfaceID && libraryMemoryIsRecallable(*memory, now) {
+			active = append(active, memory)
+		}
+	}
+	sort.Slice(active, func(i, j int) bool {
+		if !active[i].UpdatedAt.Equal(active[j].UpdatedAt) {
+			return active[i].UpdatedAt.After(active[j].UpdatedAt)
+		}
+		return active[i].ID > active[j].ID
+	})
+	out := LibraryMemoryActiveSet{Complete: len(active) <= limit}
+	if !out.Complete {
+		active = active[:limit]
+	}
+	grants := make(map[string]int)
+	for _, grant := range s.libraryMemoryGrants {
+		if grant != nil && grant.RevokedAt.IsZero() {
+			grants[grant.MemoryID]++
+		}
+	}
+	for _, memory := range active {
+		version := s.libraryMemoryVersionLocked(memory.ID, memory.CurrentVersionID)
+		if version == nil || version.Digest != memory.CurrentVersionDigest {
+			out.Complete = false
+			continue
+		}
+		out.Items = append(out.Items, LibraryMemoryActiveItem{
+			Memory: copyLibraryMemory(*memory), Version: copyLibraryMemoryVersion(*version), LiveGrants: grants[memory.ID],
+		})
+	}
+	return out, nil
 }
 
 func (s *FileStore) LibraryMemory(_ context.Context, id string) (LibraryMemory, bool) {
@@ -223,12 +282,19 @@ func (s *FileStore) CreateLibraryMCPClientMemoryProposal(_ context.Context, clie
 	return s.createLibraryMemoryWithInitialVersionLocked(memory, version)
 }
 
-func (s *FileStore) CreateLibraryMemoryVersion(_ context.Context, memoryID string, version LibraryMemoryVersion, createdBy string) (LibraryMemory, LibraryMemoryVersion, error) {
+func (s *FileStore) CreateLibraryMemoryVersion(ctx context.Context, memoryID string, version LibraryMemoryVersion, createdBy string) (LibraryMemory, LibraryMemoryVersion, error) {
+	return s.createLibraryMemoryVersionCAS(ctx, memoryID, version, createdBy, LibraryMemoryPrecondition{})
+}
+
+func (s *FileStore) createLibraryMemoryVersionCAS(_ context.Context, memoryID string, version LibraryMemoryVersion, createdBy string, pre LibraryMemoryPrecondition) (LibraryMemory, LibraryMemoryVersion, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	memory := s.libraryMemoryLocked(memoryID)
 	if memory == nil {
 		return LibraryMemory{}, LibraryMemoryVersion{}, ErrLibraryMemoryNotFound
+	}
+	if !libraryMemoryPreconditionMatches(*memory, pre) {
+		return LibraryMemory{}, LibraryMemoryVersion{}, ErrLibraryMemoryVersionConflict
 	}
 	if err := validateLibraryOpaqueRef("memory version creator", createdBy, false); err != nil {
 		return LibraryMemory{}, LibraryMemoryVersion{}, err
@@ -261,6 +327,12 @@ func (s *FileStore) CreateLibraryMemoryVersion(_ context.Context, memoryID strin
 	memory.ReviewedBy = ""
 	memory.ReviewedAt = time.Time{}
 	memory.SupersededByMemoryID = ""
+	if !memory.ExpiresAt.IsZero() && !memory.ExpiresAt.After(normalized.CreatedAt) {
+		memory.ExpiresAt = time.Time{}
+	}
+	if !memory.ReviewAfter.IsZero() && !memory.ReviewAfter.After(normalized.CreatedAt) {
+		memory.ReviewAfter = time.Time{}
+	}
 	memory.UpdatedAt = normalized.CreatedAt
 	versionCopy := copyLibraryMemoryVersion(normalized)
 	s.libraryMemoryVersions = append(s.libraryMemoryVersions, &versionCopy)
@@ -296,8 +368,11 @@ func (s *FileStore) ReviewLibraryMemory(_ context.Context, memoryID string, revi
 		return LibraryMemory{}, ErrLibraryMemoryNotFound
 	}
 	version := s.libraryMemoryVersionLocked(memoryID, review.MemoryVersionID)
-	if memory.CurrentVersionID != review.MemoryVersionID || version == nil || memory.CurrentVersionDigest != version.Digest {
+	if memory.CurrentVersionID != review.MemoryVersionID || version == nil || memory.CurrentVersionDigest != version.Digest || libraryMemoryReviewIsStale(*memory, review) {
 		return LibraryMemory{}, ErrLibraryMemoryVersionConflict
+	}
+	if err := validateLibraryMemoryReviewFreshnessFlags(review); err != nil {
+		return LibraryMemory{}, err
 	}
 	if err := validateLibraryOpaqueRef("memory reviewer", review.ReviewedBy, false); err != nil {
 		return LibraryMemory{}, err
@@ -306,34 +381,77 @@ func (s *FileStore) ReviewLibraryMemory(_ context.Context, memoryID string, revi
 	if !validLibraryMemoryAdministrativeReview(state, trust) {
 		return LibraryMemory{}, errors.New("invalid memory review state or trust")
 	}
-	if review.ReviewedAt.IsZero() {
-		review.ReviewedAt = time.Now().UTC()
+	review.ReviewedAt = normalizeLibraryMemoryReviewTime(review.ReviewedAt)
+	if state == LibraryMemoryStateActive {
+		if err := s.activeMemoryOwnerLocked(memory.AgentSurfaceID); err != nil {
+			return LibraryMemory{}, err
+		}
 	}
 	if state == LibraryMemoryStateSuperseded {
 		replacement := s.libraryMemoryLocked(review.SupersededByMemoryID)
-		if replacement == nil || replacement.ID == memoryID || !libraryMemoryIsRecallable(*replacement, time.Now().UTC()) {
+		if replacement == nil || replacement.ID == memoryID || !libraryMemoryIsRecallable(*replacement, time.Now().UTC()) || s.activeMemoryOwnerLocked(replacement.AgentSurfaceID) != nil {
 			return LibraryMemory{}, ErrLibraryMemorySupersessionIneligible
 		}
+	}
+	replaced := make([]*LibraryMemory, 0, len(review.Replaces))
+	if err := validateLibraryMemoryReplacements(memoryID, state, review.Replaces); err != nil {
+		return LibraryMemory{}, err
+	}
+	for _, target := range review.Replaces {
+		old := s.libraryMemoryLocked(target.MemoryID)
+		if old == nil || !libraryMemoryMayBeReplaced(*memory, *old, target, time.Now().UTC()) {
+			return LibraryMemory{}, ErrLibraryMemoryReplacedChanged
+		}
+		replaced = append(replaced, old)
 	}
 	before := copyLibraryMemory(*memory)
 	memory.State = state
 	memory.Trust = trust
-	if review.ExpiresAt != nil {
-		memory.ExpiresAt = review.ExpiresAt.UTC()
-	}
-	if review.ReviewAfter != nil {
-		memory.ReviewAfter = review.ReviewAfter.UTC()
-	}
+	applyLibraryMemoryReviewFreshness(memory, review)
 	memory.SupersededByMemoryID = review.SupersededByMemoryID
 	memory.ReviewedBy = review.ReviewedBy
-	memory.ReviewedAt = review.ReviewedAt.UTC()
-	memory.UpdatedAt = review.ReviewedAt.UTC()
-	if err := validateLibraryMemory(*memory); err != nil {
+	memory.ReviewedAt = review.ReviewedAt
+	memory.UpdatedAt = review.ReviewedAt
+	type revokedGrant struct {
+		grant  *LibraryMemoryGrant
+		before LibraryMemoryGrant
+	}
+	var revoked []revokedGrant
+	rollback := func() {
 		*memory = before
+		for _, item := range revoked {
+			*item.grant = item.before
+		}
+	}
+	if err := validateLibraryMemoryActivationFreshness(*memory, review, review.ReviewedAt); err != nil {
+		rollback()
 		return LibraryMemory{}, err
 	}
+	if err := validateLibraryMemory(*memory); err != nil {
+		rollback()
+		return LibraryMemory{}, err
+	}
+	replacedBefore := make([]LibraryMemory, len(replaced))
+	inactive := map[string]bool{memoryID: state != LibraryMemoryStateActive}
+	for index, old := range replaced {
+		replacedBefore[index] = copyLibraryMemory(*old)
+		*old = supersedeLibraryMemory(*old, *memory)
+		inactive[old.ID] = true
+	}
+	// A memory agents can no longer recall keeps no live shares.
+	for _, grant := range s.libraryMemoryGrants {
+		if grant == nil || !inactive[grant.MemoryID] || !grant.RevokedAt.IsZero() {
+			continue
+		}
+		revoked = append(revoked, revokedGrant{grant: grant, before: copyLibraryMemoryGrant(*grant)})
+		grant.RevokedBy = review.ReviewedBy
+		grant.RevokedAt = review.ReviewedAt
+	}
 	if err := s.saveLocked(); err != nil {
-		*memory = before
+		rollback()
+		for index, old := range replaced {
+			*old = replacedBefore[index]
+		}
 		return LibraryMemory{}, err
 	}
 	return copyLibraryMemory(*memory), nil
@@ -375,15 +493,14 @@ func (s *FileStore) CreateLibraryMemoryGrant(_ context.Context, grant LibraryMem
 	if !libraryMemoryIsRecallable(*memory, time.Now().UTC()) || memory.CurrentVersionID != grant.MemoryVersionID || memory.CurrentVersionDigest != grant.MemoryVersionDigest {
 		return LibraryMemoryGrant{}, ErrLibraryMemoryGrantIneligible
 	}
+	if err := s.activeMemoryOwnerLocked(memory.AgentSurfaceID); err != nil {
+		return LibraryMemoryGrant{}, err
+	}
 	if memory.AgentSurfaceID == grant.AgentSurfaceID {
 		return LibraryMemoryGrant{}, ErrLibraryMemoryGrantOwner
 	}
-	client, found := s.mcpClientByIDLocked(grant.AgentSurfaceID)
-	if !found {
-		return LibraryMemoryGrant{}, ErrMCPClientNotFound
-	}
-	if client.Status != MCPClientStatusActive {
-		return LibraryMemoryGrant{}, ErrMCPClientRevoked
+	if err := s.activeMemoryOwnerLocked(grant.AgentSurfaceID); err != nil {
+		return LibraryMemoryGrant{}, err
 	}
 	version := s.libraryMemoryVersionLocked(grant.MemoryID, grant.MemoryVersionID)
 	if version == nil || version.Digest != grant.MemoryVersionDigest {
@@ -401,32 +518,49 @@ func (s *FileStore) CreateLibraryMemoryGrant(_ context.Context, grant LibraryMem
 	return copyLibraryMemoryGrant(copy), nil
 }
 
-func (s *FileStore) RevokeLibraryMemoryGrant(_ context.Context, memoryID, grantID, revokedBy string, revokedAt time.Time) (LibraryMemoryGrant, error) {
+func (s *FileStore) RevokeLibraryMemoryGrant(ctx context.Context, memoryID, grantID, revokedBy string, revokedAt time.Time) (LibraryMemoryGrant, error) {
+	grant, _, err := s.revokeLibraryMemoryGrantTransition(ctx, memoryID, grantID, revokedBy, revokedAt)
+	return grant, err
+}
+
+func (s *FileStore) revokeLibraryMemoryGrantTransition(_ context.Context, memoryID, grantID, revokedBy string, revokedAt time.Time) (LibraryMemoryGrant, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := validateLibraryOpaqueRef("memory grant revoker", revokedBy, false); err != nil {
-		return LibraryMemoryGrant{}, err
+		return LibraryMemoryGrant{}, false, err
 	}
 	if s.libraryMemoryLocked(memoryID) == nil {
-		return LibraryMemoryGrant{}, ErrLibraryMemoryNotFound
+		return LibraryMemoryGrant{}, false, ErrLibraryMemoryNotFound
 	}
 	grant := s.libraryMemoryGrantLocked(memoryID, grantID)
 	if grant == nil {
-		return LibraryMemoryGrant{}, ErrLibraryMemoryGrantNotFound
+		return LibraryMemoryGrant{}, false, ErrLibraryMemoryGrantNotFound
 	}
 	if !grant.RevokedAt.IsZero() {
-		return copyLibraryMemoryGrant(*grant), nil
+		return copyLibraryMemoryGrant(*grant), false, nil
 	}
 	if revokedAt.IsZero() {
 		revokedAt = time.Now().UTC()
 	}
+	revokedAt = revokedAt.UTC().Truncate(time.Microsecond)
 	before := copyLibraryMemoryGrant(*grant)
 	grant.RevokedBy, grant.RevokedAt = revokedBy, revokedAt.UTC()
 	if err := s.saveLocked(); err != nil {
 		*grant = before
-		return LibraryMemoryGrant{}, err
+		return LibraryMemoryGrant{}, false, err
 	}
-	return copyLibraryMemoryGrant(*grant), nil
+	return copyLibraryMemoryGrant(*grant), true, nil
+}
+
+func (s *FileStore) activeMemoryOwnerLocked(agentSurfaceID string) error {
+	client, found := s.mcpClientByIDLocked(agentSurfaceID)
+	if !found {
+		return ErrMCPClientNotFound
+	}
+	if client.Status != MCPClientStatusActive {
+		return ErrMCPClientRevoked
+	}
+	return nil
 }
 
 func (s *FileStore) liveLibraryMemoryClientLocked(client MCPClient) (*MCPClient, error) {
@@ -470,7 +604,7 @@ func (s *FileStore) LibraryMemoryRecallSelections(_ context.Context, client MCPC
 		}
 		memory := s.libraryMemoryLocked(grant.MemoryID)
 		version := s.libraryMemoryVersionLocked(grant.MemoryID, grant.MemoryVersionID)
-		if memory == nil || version == nil || !libraryMemoryIsRecallable(*memory, now) || version.Digest != grant.MemoryVersionDigest {
+		if memory == nil || version == nil || !libraryMemoryIsRecallable(*memory, now) || version.Digest != grant.MemoryVersionDigest || s.activeMemoryOwnerLocked(memory.AgentSurfaceID) != nil {
 			continue
 		}
 		key := memory.ID + "\x00" + version.ID
@@ -503,21 +637,31 @@ func (s *FileStore) LibraryMemoryReadSelection(_ context.Context, client MCPClie
 		return LibraryMemorySelection{Memory: copyLibraryMemory(*memory), Version: copyLibraryMemoryVersion(*version), Access: LibraryMemoryAccessOwnSurface}, true, nil
 	}
 	grant := s.activeLibraryMemoryGrantLocked(memoryID, stored.ID)
-	if grant == nil || grant.MemoryVersionID != version.ID || grant.MemoryVersionDigest != version.Digest {
+	if grant == nil || grant.MemoryVersionID != version.ID || grant.MemoryVersionDigest != version.Digest || s.activeMemoryOwnerLocked(memory.AgentSurfaceID) != nil {
 		return LibraryMemorySelection{}, false, nil
 	}
 	return LibraryMemorySelection{Memory: copyLibraryMemory(*memory), Version: copyLibraryMemoryVersion(*version), Access: LibraryMemoryAccessGranted, GrantID: grant.ID}, true, nil
 }
 
-func (s *FileStore) ForgetLibraryMemory(_ context.Context, memoryID string) error {
+func (s *FileStore) ForgetLibraryMemory(ctx context.Context, memoryID string) error {
+	_, err := s.forgetLibraryMemoryCAS(ctx, memoryID, LibraryMemoryPrecondition{})
+	return err
+}
+
+func (s *FileStore) forgetLibraryMemoryCAS(_ context.Context, memoryID string, pre LibraryMemoryPrecondition) (LibraryMemory, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.libraryMemoryLocked(memoryID) == nil {
-		return ErrLibraryMemoryNotFound
+	target := s.libraryMemoryLocked(memoryID)
+	if target == nil {
+		return LibraryMemory{}, ErrLibraryMemoryNotFound
 	}
+	if !libraryMemoryPreconditionMatches(*target, pre) {
+		return LibraryMemory{}, ErrLibraryMemoryVersionConflict
+	}
+	deleted := copyLibraryMemory(*target)
 	oldMemories, oldVersions, oldGrants := s.libraryMemories, s.libraryMemoryVersions, s.libraryMemoryGrants
 	memories := make([]*LibraryMemory, 0, len(oldMemories)-1)
-	now := time.Now().UTC()
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	for _, memory := range oldMemories {
 		if memory == nil || memory.ID == memoryID {
 			continue
@@ -548,7 +692,7 @@ func (s *FileStore) ForgetLibraryMemory(_ context.Context, memoryID string) erro
 	s.libraryMemories, s.libraryMemoryVersions, s.libraryMemoryGrants = memories, versions, grants
 	if err := s.saveLocked(); err != nil {
 		s.libraryMemories, s.libraryMemoryVersions, s.libraryMemoryGrants = oldMemories, oldVersions, oldGrants
-		return err
+		return LibraryMemory{}, err
 	}
-	return nil
+	return deleted, nil
 }

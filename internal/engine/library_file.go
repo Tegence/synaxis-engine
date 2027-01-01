@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -227,7 +228,7 @@ func (s *FileStore) LibraryConsoleSkillPage(_ context.Context, cursor LibraryCon
 	}
 	items := make([]LibraryConsoleSkill, 0, len(s.librarySkills))
 	for _, skill := range s.librarySkills {
-		if skill == nil {
+		if skill == nil || skill.Private {
 			continue
 		}
 		if !cursor.Timestamp.IsZero() && !(skill.UpdatedAt.Before(cursor.Timestamp) || (skill.UpdatedAt.Equal(cursor.Timestamp) && skill.ID < cursor.ID)) {
@@ -412,10 +413,16 @@ func (s *FileStore) LibrarySkillVersion(_ context.Context, skillID, id string) (
 func (s *FileStore) CreateLibrarySkillVersion(_ context.Context, version LibrarySkillVersion) (LibrarySkillVersion, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.createLibrarySkillVersionLocked(version, nil)
+	return s.createLibrarySkillVersionLocked(version, nil, "", false)
 }
 
-func (s *FileStore) createLibrarySkillVersionLocked(version LibrarySkillVersion, bundle *LibrarySkillBundle) (LibrarySkillVersion, error) {
+func (s *FileStore) createLibrarySkillVersionCAS(_ context.Context, version LibrarySkillVersion, bundle *LibrarySkillBundle, expectedLatestVersionID string) (LibrarySkillVersion, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.createLibrarySkillVersionLocked(version, bundle, expectedLatestVersionID, false)
+}
+
+func (s *FileStore) createLibrarySkillVersionLocked(version LibrarySkillVersion, bundle *LibrarySkillBundle, expectedLatestVersionID string, allowPrivate bool) (LibrarySkillVersion, error) {
 	if isBuiltInLibrarySkillID(version.SkillID) || isReservedBuiltInLibraryVersionID(version.ID) {
 		return LibrarySkillVersion{}, ErrLibraryBuiltInManaged
 	}
@@ -423,12 +430,24 @@ func (s *FileStore) createLibrarySkillVersionLocked(version LibrarySkillVersion,
 	if skill == nil {
 		return LibrarySkillVersion{}, ErrLibrarySkillNotFound
 	}
-	if err := requireLibrarySkillFilesDeclared(s.latestLibrarySkillVersionLocked(skill.ID), libraryBundleDeclaresFiles(bundle)); err != nil {
+	if !allowPrivate && skill.Private {
+		return LibrarySkillVersion{}, ErrLibraryMemberSkillAccess
+	}
+	latest := s.latestLibrarySkillVersionLocked(skill.ID)
+	if expected := strings.TrimSpace(expectedLatestVersionID); expected != "" && (latest == nil || latest.ID != expected) {
+		return LibrarySkillVersion{}, ErrLibrarySkillVersionConflict
+	}
+	if err := requireLibrarySkillFilesDeclared(latest, libraryBundleDeclaresFiles(bundle)); err != nil {
 		return LibrarySkillVersion{}, err
 	}
 	if bundle != nil {
 		if err := s.requireLibrarySkillBlobsLocked(*bundle); err != nil {
 			return LibrarySkillVersion{}, err
+		}
+		if bundle.SkillName != nil {
+			if err := validateLibrarySkillNameUpdate(*bundle.SkillName); err != nil {
+				return LibrarySkillVersion{}, err
+			}
 		}
 		if bundle.SkillDescription != nil {
 			if err := validateLibrarySkillDescriptionUpdate(*bundle.SkillDescription); err != nil {
@@ -461,15 +480,18 @@ func (s *FileStore) createLibrarySkillVersionLocked(version LibrarySkillVersion,
 		addedBlobs = s.storeLibrarySkillBlobsLocked(bundle.Blobs, normalized.CreatedAt)
 	}
 	copy := copyLibrarySkillVersion(normalized)
-	previousUpdatedAt, previousDescription := skill.UpdatedAt, skill.Description
+	previousUpdatedAt, previousName, previousDescription := skill.UpdatedAt, skill.Name, skill.Description
 	skill.UpdatedAt = normalized.CreatedAt
+	if bundle != nil && bundle.SkillName != nil {
+		skill.Name = strings.TrimSpace(*bundle.SkillName)
+	}
 	if bundle != nil && bundle.SkillDescription != nil {
 		skill.Description = *bundle.SkillDescription
 	}
 	s.librarySkillVersions = append(s.librarySkillVersions, &copy)
 	if err := s.saveLocked(); err != nil {
 		s.librarySkillVersions = s.librarySkillVersions[:len(s.librarySkillVersions)-1]
-		skill.UpdatedAt, skill.Description = previousUpdatedAt, previousDescription
+		skill.UpdatedAt, skill.Name, skill.Description = previousUpdatedAt, previousName, previousDescription
 		s.removeLibrarySkillBlobsLocked(addedBlobs)
 		return LibrarySkillVersion{}, err
 	}
@@ -832,6 +854,11 @@ func (s *FileStore) upsertLibrarySkillBindingLocked(binding LibrarySkillBinding)
 	if err != nil {
 		return LibrarySkillBinding{}, err
 	}
+	if normalized.ScopeKind == LibraryScopeAgentSurface {
+		if client, ok := s.mcpClientByIDLocked(normalized.ScopeID); ok && client.Status == MCPClientStatusRevoked {
+			return LibrarySkillBinding{}, ErrMCPClientRevoked
+		}
+	}
 	if s.librarySkillLocked(normalized.SkillID) == nil {
 		return LibrarySkillBinding{}, ErrLibrarySkillNotFound
 	}
@@ -879,6 +906,9 @@ func (s *FileStore) upsertLibrarySkillBindingLocked(binding LibrarySkillBinding)
 func (s *FileStore) DeleteLibrarySkillBinding(_ context.Context, skillID, bindingID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if skill := s.librarySkillLocked(skillID); skill != nil && skill.Private {
+		return ErrLibraryMemberSkillAccess
+	}
 	return s.deleteLibrarySkillBindingLocked(skillID, bindingID)
 }
 
@@ -925,8 +955,12 @@ func (s *FileStore) LibrarySkillEvaluations(_ context.Context, skillID string) (
 func (s *FileStore) CreateLibrarySkillEvaluation(_ context.Context, evaluation LibrarySkillEvaluation) (LibrarySkillEvaluation, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.librarySkillLocked(evaluation.SkillID) == nil {
+	skill := s.librarySkillLocked(evaluation.SkillID)
+	if skill == nil {
 		return LibrarySkillEvaluation{}, ErrLibrarySkillNotFound
+	}
+	if skill.Private {
+		return LibrarySkillEvaluation{}, ErrLibraryMemberSkillAccess
 	}
 	if s.librarySkillVersionLocked(evaluation.SkillID, evaluation.SkillVersionID) == nil {
 		return LibrarySkillEvaluation{}, ErrLibrarySkillVersionNotFound
@@ -1598,7 +1632,11 @@ func (s *FileStore) LibraryArtifactVersion(_ context.Context, artifactID, id str
 	return copyLibraryArtifactVersion(*version), true
 }
 
-func (s *FileStore) CreateLibraryArtifactVersion(_ context.Context, version LibraryArtifactVersion) (LibraryArtifactVersion, error) {
+func (s *FileStore) CreateLibraryArtifactVersion(ctx context.Context, version LibraryArtifactVersion) (LibraryArtifactVersion, error) {
+	return s.createLibraryArtifactVersionCAS(ctx, version, "")
+}
+
+func (s *FileStore) createLibraryArtifactVersionCAS(_ context.Context, version LibraryArtifactVersion, expectedLatestVersionID string) (LibraryArtifactVersion, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if artifact := s.libraryArtifactLocked(version.ArtifactID); artifact == nil || artifact.ContentKind == LibraryContentChatReply {
@@ -1611,9 +1649,13 @@ func (s *FileStore) CreateLibraryArtifactVersion(_ context.Context, version Libr
 	if normalized.ID == "" {
 		normalized.ID = newLibraryArtifactVersionID()
 	}
+	latest := s.latestLibraryArtifactVersionLocked(normalized.ArtifactID)
+	if expectedLatestVersionID != "" && (latest == nil || latest.ID != expectedLatestVersionID) {
+		return LibraryArtifactVersion{}, ErrLibraryArtifactVersionConflict
+	}
 	// A text revision never follows an image head; the image path enforces
 	// the reverse. History stays in one media class per artifact.
-	if latest := s.latestLibraryArtifactVersionLocked(normalized.ArtifactID); latest != nil && latest.Format == LibraryArtifactFormatImage {
+	if latest != nil && latest.Format == LibraryArtifactFormatImage {
 		return LibraryArtifactVersion{}, ErrLibraryArtifactFormatMismatch
 	}
 	for _, existing := range s.libraryArtifactVersions {
@@ -1675,6 +1717,7 @@ func (s *FileStore) ActiveLibraryArtifactGrant(_ context.Context, artifactID, ag
 func (s *FileStore) CreateLibraryArtifactGrant(_ context.Context, grant LibraryArtifactGrant) (LibraryArtifactGrant, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	requireHead := grant.RequireHead
 	if grant.ID == "" {
 		grant.ID = newLibraryArtifactGrantID()
 	}
@@ -1686,7 +1729,8 @@ func (s *FileStore) CreateLibraryArtifactGrant(_ context.Context, grant LibraryA
 	if !grant.RevokedAt.IsZero() {
 		return LibraryArtifactGrant{}, errors.New("new artifact grant must be live")
 	}
-	if s.libraryArtifactLocked(grant.ArtifactID) == nil {
+	artifact := s.libraryArtifactLocked(grant.ArtifactID)
+	if artifact == nil || artifact.ContentKind == LibraryContentChatReply {
 		return LibraryArtifactGrant{}, ErrLibraryArtifactNotFound
 	}
 	client, found := s.mcpClientByIDLocked(grant.AgentSurfaceID)
@@ -1700,10 +1744,25 @@ func (s *FileStore) CreateLibraryArtifactGrant(_ context.Context, grant LibraryA
 	if version == nil || version.Digest != grant.ArtifactVersionDigest {
 		return LibraryArtifactGrant{}, ErrLibraryArtifactVersionNotFound
 	}
+	if requireHead {
+		var head *LibraryArtifactVersion
+		for _, candidate := range s.libraryArtifactVersions {
+			if candidate.ArtifactID != grant.ArtifactID {
+				continue
+			}
+			if head == nil || candidate.Version > head.Version {
+				head = candidate
+			}
+		}
+		if head == nil || head.ID != grant.ArtifactVersionID || head.Digest != grant.ArtifactVersionDigest {
+			return LibraryArtifactGrant{}, ErrLibraryArtifactVersionNotFound
+		}
+	}
 	if s.activeLibraryArtifactGrantLocked(grant.ArtifactID, grant.AgentSurfaceID) != nil {
 		return LibraryArtifactGrant{}, ErrLibraryArtifactGrantExists
 	}
 	copy := copyLibraryArtifactGrant(grant)
+	copy.RequireHead = false
 	s.libraryArtifactGrants = append(s.libraryArtifactGrants, &copy)
 	if err := s.saveLocked(); err != nil {
 		s.libraryArtifactGrants = s.libraryArtifactGrants[:len(s.libraryArtifactGrants)-1]
@@ -1746,10 +1805,15 @@ func (s *FileStore) ReviewLibraryArtifactVersion(ctx context.Context, artifactID
 	return s.ReviewLibraryArtifactVersionWithComment(ctx, artifactID, versionID, status, reviewedBy, "", reviewedAt)
 }
 
-func (s *FileStore) ReviewLibraryArtifactVersionWithComment(_ context.Context, artifactID, versionID, status, reviewedBy, comment string, reviewedAt time.Time) (LibraryArtifactVersion, error) {
+func (s *FileStore) ReviewLibraryArtifactVersionWithComment(ctx context.Context, artifactID, versionID, status, reviewedBy, comment string, reviewedAt time.Time) (LibraryArtifactVersion, error) {
+	return s.reviewLibraryArtifactVersionCAS(ctx, artifactID, versionID, status, reviewedBy, comment, reviewedAt, "", "")
+}
+
+func (s *FileStore) reviewLibraryArtifactVersionCAS(_ context.Context, artifactID, versionID, status, reviewedBy, comment string, reviewedAt time.Time, expectedLatestVersionID, expectedRedactionStatus string) (LibraryArtifactVersion, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.libraryArtifactLocked(artifactID) == nil {
+	artifact := s.libraryArtifactLocked(artifactID)
+	if artifact == nil || artifact.ContentKind == LibraryContentChatReply {
 		return LibraryArtifactVersion{}, ErrLibraryArtifactNotFound
 	}
 	if status != LibraryRedactionApproved && status != LibraryRedactionRejected {
@@ -1761,12 +1825,27 @@ func (s *FileStore) ReviewLibraryArtifactVersionWithComment(_ context.Context, a
 	if err := validateLibraryReviewComment(comment); err != nil {
 		return LibraryArtifactVersion{}, err
 	}
+	if expectedLatestVersionID != "" {
+		latest := s.latestLibraryArtifactVersionLocked(artifactID)
+		if latest == nil || latest.ID != expectedLatestVersionID {
+			return LibraryArtifactVersion{}, ErrLibraryArtifactVersionConflict
+		}
+	}
 	version := s.libraryArtifactVersionLocked(artifactID, versionID)
 	if version == nil {
 		return LibraryArtifactVersion{}, ErrLibraryArtifactVersionNotFound
 	}
 	if !version.PublicationClaimedAt.IsZero() {
 		return LibraryArtifactVersion{}, ErrLibraryArtifactPublicationClaimed
+	}
+	if expectedRedactionStatus != "" {
+		currentStatus := version.RedactionStatus
+		if currentStatus == "" {
+			currentStatus = LibraryRedactionPending
+		}
+		if currentStatus != expectedRedactionStatus {
+			return LibraryArtifactVersion{}, ErrLibraryArtifactVersionConflict
+		}
 	}
 	before := copyLibraryArtifactVersion(*version)
 	version.RedactionStatus, version.ReviewedBy, version.ReviewComment = status, reviewedBy, comment
@@ -1787,7 +1866,7 @@ func (s *FileStore) ReviewLibraryArtifactVersionWithComment(_ context.Context, a
 // cannot diverge.
 func (s *FileStore) libraryPublicationCandidateLocked(artifactID string) (LibraryPublicationCandidate, error) {
 	artifact := s.libraryArtifactLocked(artifactID)
-	if artifact == nil {
+	if artifact == nil || artifact.ContentKind == LibraryContentChatReply {
 		return LibraryPublicationCandidate{}, ErrLibraryArtifactNotFound
 	}
 	var latest *LibraryArtifactVersion
@@ -1806,6 +1885,9 @@ func (s *FileStore) libraryPublicationCandidateLocked(artifactID string) (Librar
 		return LibraryPublicationCandidate{}, ErrLibraryPublicationNotReady
 	}
 	if latest.RedactionStatus != LibraryRedactionApproved || latest.ReviewedAt.IsZero() {
+		return LibraryPublicationCandidate{}, ErrLibraryPublicationNotReady
+	}
+	if strings.TrimSpace(latest.Body) == "" {
 		return LibraryPublicationCandidate{}, ErrLibraryPublicationNotReady
 	}
 	candidate := LibraryPublicationCandidate{

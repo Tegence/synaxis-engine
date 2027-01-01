@@ -117,6 +117,89 @@ func (s *PgStore) pruneSkillGrantBindingsTx(ctx context.Context, tx pgx.Tx, g Li
 	}
 	return nil
 }
+
+// Call with the skill row held FOR UPDATE so wall-clock expired bindings are
+// pruned atomically with share writes without holding locks on other skills.
+func (s *PgStore) pruneExpiredSkillGrantBindingsForSkillTx(ctx context.Context, tx pgx.Tx, skillID string, grants []LibrarySkillGrant, now time.Time) error {
+	rows, err := tx.Query(ctx, `SELECT `+libraryBindingColumns+` FROM narthex_library_skill_bindings WHERE skill_id=$1 AND shared_grant_id<>''`, skillID)
+	if err != nil {
+		return err
+	}
+	bindings := []LibrarySkillBinding{}
+	for rows.Next() {
+		b, e := s.scanLibrarySkillBinding(rows)
+		if e != nil {
+			rows.Close()
+			return e
+		}
+		bindings = append(bindings, b)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	if len(bindings) == 0 {
+		return nil
+	}
+	clients, err := s.skillGrantClientsTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	for _, b := range bindings {
+		if !skillBindingGrantAllowed(b, grants, clients, now) {
+			if _, err := tx.Exec(ctx, `DELETE FROM narthex_library_skill_bindings WHERE id=$1`, b.ID); err != nil {
+				return err
+			}
+			if _, err := s.bumpLibrarySkillBindingGenerationForUpdateTx(ctx, tx, b.SkillID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Call with every affected skill locked so wall-clock expired bindings and
+// revoked/excluded shared bindings are pruned atomically, matching FileStore.
+func (s *PgStore) pruneDisallowedSkillGrantBindingsTx(ctx context.Context, tx pgx.Tx, grants []LibrarySkillGrant, now time.Time) error {
+	rows, err := tx.Query(ctx, `SELECT `+libraryBindingColumns+` FROM narthex_library_skill_bindings WHERE shared_grant_id<>''`)
+	if err != nil {
+		return err
+	}
+	bindings := []LibrarySkillBinding{}
+	for rows.Next() {
+		b, e := s.scanLibrarySkillBinding(rows)
+		if e != nil {
+			rows.Close()
+			return e
+		}
+		bindings = append(bindings, b)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	if len(bindings) == 0 {
+		return nil
+	}
+	clients, err := s.skillGrantClientsTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	for _, b := range bindings {
+		if !skillBindingGrantAllowed(b, grants, clients, now) {
+			if _, err := tx.Exec(ctx, `DELETE FROM narthex_library_skill_bindings WHERE id=$1`, b.ID); err != nil {
+				return err
+			}
+			if _, err := s.bumpLibrarySkillBindingGenerationForUpdateTx(ctx, tx, b.SkillID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (s *PgStore) LibrarySkillGrants(ctx context.Context, r LibrarySkillGrantRequest) (LibrarySkillGrantResponse, error) {
 	if err := validateSkillGrantRequest(r); err != nil {
 		return LibrarySkillGrantResponse{}, err
@@ -150,8 +233,10 @@ func (s *PgStore) LibrarySkillGrants(ctx context.Context, r LibrarySkillGrantReq
 		return LibrarySkillGrantResponse{}, err
 	}
 	found := false
+	now := time.Now().UTC()
 	out := LibrarySkillGrantResponse{Shares: []LibrarySkillGrant{}}
-	for _, g := range grants {
+	for i := range grants {
+		g := grants[i]
 		changed := false
 		if r.Operation == "set-recipients" && g.ID == r.GrantID {
 			found = true
@@ -167,7 +252,6 @@ func (s *PgStore) LibrarySkillGrants(ctx context.Context, r LibrarySkillGrantReq
 		}
 		if r.Operation == "end-subject" && g.RevokedAt == nil {
 			if g.OwnerSubject == r.Subject {
-				now := time.Now().UTC()
 				g.RevokedAt = &now
 				changed = true
 			} else if !slices.Contains(g.ExcludedSubjects, r.Subject) {
@@ -184,6 +268,7 @@ func (s *PgStore) LibrarySkillGrants(ctx context.Context, r LibrarySkillGrantReq
 			if err := s.pruneSkillGrantBindingsTx(ctx, tx, g); err != nil {
 				return out, err
 			}
+			grants[i] = g
 		}
 		out.Shares = append(out.Shares, g)
 		if g.ID == r.GrantID {
@@ -193,6 +278,11 @@ func (s *PgStore) LibrarySkillGrants(ctx context.Context, r LibrarySkillGrantReq
 	}
 	if r.Operation == "set-recipients" && !found {
 		return out, ErrLibrarySkillGrantNotFound
+	}
+	if r.Operation != "list" {
+		if err := s.pruneDisallowedSkillGrantBindingsTx(ctx, tx, grants, now); err != nil {
+			return out, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return out, err
@@ -216,6 +306,11 @@ func (s *PgStore) memberSkillSharing(ctx context.Context, r LibraryMemberSkillRe
 		return LibraryMemberSkillResponse{}, ErrLibrarySkillNotFound
 	}
 	out := LibraryMemberSkillResponse{Shares: []LibrarySkillGrant{}}
+	now := time.Now().UTC()
+	grants, err := s.skillGrantsTx(ctx, tx)
+	if err != nil {
+		return out, err
+	}
 	if r.Operation == "share" {
 		var id string
 		if err := tx.QueryRow(ctx, `SELECT id FROM narthex_library_skill_versions WHERE id=$1 AND skill_id=$2`, r.VersionID, r.SkillID).Scan(&id); err != nil {
@@ -224,6 +319,9 @@ func (s *PgStore) memberSkillSharing(ctx context.Context, r LibraryMemberSkillRe
 			}
 			return out, err
 		}
+		if activeSkillGrantForRecipient(grants, r.SkillID, r.Subject, r.RecipientKind, r.RecipientRef, now) != nil {
+			return out, ErrLibrarySkillGrantExists
+		}
 		g, err := newMemberSkillGrant(r)
 		if err != nil {
 			return out, err
@@ -231,16 +329,62 @@ func (s *PgStore) memberSkillSharing(ctx context.Context, r LibraryMemberSkillRe
 		if err := s.saveSkillGrantTx(ctx, tx, g); err != nil {
 			return out, err
 		}
-		out.Share = &g
+		c := copyLibrarySkillGrant(g)
+		out.Share = &c
+		grants = append(grants, g)
 	}
-	grants, err := s.skillGrantsTx(ctx, tx)
-	if err != nil {
-		return out, err
+	if r.Operation == "update-share" {
+		if r.VersionID != "" {
+			var id string
+			if err := tx.QueryRow(ctx, `SELECT id FROM narthex_library_skill_versions WHERE id=$1 AND skill_id=$2`, r.VersionID, r.SkillID).Scan(&id); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return out, ErrLibrarySkillVersionNotFound
+				}
+				return out, err
+			}
+		}
+		if r.ExpiresAt != nil && !r.ExpiresAt.After(now) {
+			return out, errors.New("share expiry must be in the future")
+		}
 	}
 	found := false
-	for _, g := range grants {
+	for i := range grants {
+		g := grants[i]
 		if g.SkillID != r.SkillID || g.OwnerSubject != r.Subject {
 			continue
+		}
+		if r.Operation == "update-share" && g.ID == r.GrantID {
+			found = true
+			if g.Revision != r.Revision {
+				return out, ErrLibraryMemberSkillConflict
+			}
+			if !skillGrantActive(g, now) {
+				return out, ErrLibraryMemberSkillConflict
+			}
+			versionChanged := r.VersionID != "" && r.VersionID != g.VersionID
+			expiryCleared := r.ClearExpiry && g.ExpiresAt != nil
+			expirySet := r.ExpiresAt != nil && (g.ExpiresAt == nil || !g.ExpiresAt.Equal(r.ExpiresAt.UTC()))
+			if versionChanged || expiryCleared || expirySet {
+				if versionChanged {
+					g.VersionID = r.VersionID
+				}
+				if expiryCleared {
+					g.ExpiresAt = nil
+				} else if expirySet {
+					v := r.ExpiresAt.UTC()
+					g.ExpiresAt = &v
+				}
+				g.Revision++
+				if err := s.saveSkillGrantTx(ctx, tx, g); err != nil {
+					return out, err
+				}
+				if err := s.pruneSkillGrantBindingsTx(ctx, tx, g); err != nil {
+					return out, err
+				}
+				grants[i] = g
+			}
+			c := copyLibrarySkillGrant(g)
+			out.Share = &c
 		}
 		if r.Operation == "revoke-share" && g.ID == r.GrantID {
 			found = true
@@ -248,23 +392,28 @@ func (s *PgStore) memberSkillSharing(ctx context.Context, r LibraryMemberSkillRe
 				return out, ErrLibraryMemberSkillConflict
 			}
 			if g.RevokedAt == nil {
-				now := time.Now().UTC()
 				g.RevokedAt = &now
+				g.Revision++
+				if err := s.saveSkillGrantTx(ctx, tx, g); err != nil {
+					return out, err
+				}
+				if err := s.pruneSkillGrantBindingsTx(ctx, tx, g); err != nil {
+					return out, err
+				}
+				grants[i] = g
 			}
-			g.Revision++
-			if err := s.saveSkillGrantTx(ctx, tx, g); err != nil {
-				return out, err
-			}
-			if err := s.pruneSkillGrantBindingsTx(ctx, tx, g); err != nil {
-				return out, err
-			}
-			c := g
+			c := copyLibrarySkillGrant(g)
 			out.Share = &c
 		}
 		out.Shares = append(out.Shares, g)
 	}
-	if r.Operation == "revoke-share" && !found {
+	if (r.Operation == "revoke-share" || r.Operation == "update-share") && !found {
 		return out, ErrLibrarySkillGrantNotFound
+	}
+	if r.Operation == "share" || r.Operation == "update-share" || r.Operation == "revoke-share" {
+		if err := s.pruneExpiredSkillGrantBindingsForSkillTx(ctx, tx, r.SkillID, grants, now); err != nil {
+			return out, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return out, err

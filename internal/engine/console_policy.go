@@ -1,13 +1,18 @@
 package engine
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
@@ -21,6 +26,10 @@ var toolAliasPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
 // former namespace manager must not learn the destination folder through an
 // error response after their authorization was revoked.
 func writeAccountPolicyMutationError(w http.ResponseWriter, err error, fallback string) {
+	if errors.Is(err, ErrInvalidConnectionScope) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "only a shared connection can use each member's own account"})
+		return
+	}
 	if errors.Is(err, ErrAccountPolicyPrecondition) ||
 		errors.Is(err, ErrAccountIncarnation) ||
 		errors.Is(err, ErrConnectionNamespaceRevision) {
@@ -67,9 +76,19 @@ func (c *ConsoleAPI) handleToolPolicy(w http.ResponseWriter, r *http.Request) {
 		Description      *string           `json:"description"`
 		Enabled          *bool             `json:"enabled"`
 		GovernancePreset *GovernancePreset `json:"governancePreset"`
+		Revision         *int64            `json:"revision"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	if err := dec.Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	if req.Revision != nil && *req.Revision < 1 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "revision must be positive"})
 		return
 	}
 	override := account.ToolOverrides[toolName]
@@ -106,7 +125,12 @@ func (c *ConsoleAPI) handleToolPolicy(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "description must be at most 8000 bytes"})
 			return
 		}
+		if !utf8.ValidString(override.Description) || hasDisallowedMultiLineRunes(override.Description) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "description must not contain control or hidden formatting characters"})
+			return
+		}
 	}
+	beforePreset := account.ToolOverrides[toolName].GovernancePreset
 	if req.GovernancePreset != nil {
 		preset, err := normalizedGovernancePreset(*req.GovernancePreset)
 		if err != nil {
@@ -120,6 +144,10 @@ func (c *ConsoleAPI) handleToolPolicy(w http.ResponseWriter, r *http.Request) {
 		if preset.requiresApproval() && accountDeliveredOnlyByExactGrant(account) {
 			writeApprovalNotSupportedForDelegated(w, r)
 			return
+		}
+		if preset == "" && account.AsksBeforeDestructive() {
+			// Without this the connection's own answer would apply again.
+			preset = GovernancePresetStandard
 		}
 		override.GovernancePreset = preset
 	}
@@ -141,30 +169,78 @@ func (c *ConsoleAPI) handleToolPolicy(w http.ResponseWriter, r *http.Request) {
 	} else {
 		overrides[toolName] = override
 	}
-	if _, err := c.store.UpdateAccountPolicy(r.Context(), accountID, accountPolicyPrecondition(account), AccountPolicyMutation{
+	pre := accountPolicyPrecondition(account)
+	if req.Revision != nil {
+		pre.Revision = *req.Revision
+	}
+	updatedAccount, err := c.store.UpdateAccountPolicy(r.Context(), accountID, pre, AccountPolicyMutation{
 		DisabledTools: &disabled,
 		ToolOverrides: &overrides,
-	}); err != nil {
+	})
+	if err != nil {
 		writeAccountPolicyMutationError(w, err, "could not update connection policy")
 		return
 	}
+	if updatedAccount.Revision != account.Revision {
+		cancelNote := "tool policy changed"
+		toolDisabled := slices.Contains(updatedAccount.DisabledTools, toolName)
+		presetRequiresApproval := override.GovernancePreset.requiresApproval()
+		presetTightenedHighRisk := override.GovernancePreset == GovernancePresetHighRisk && beforePreset != GovernancePresetHighRisk
+		if req.Enabled != nil && !*req.Enabled && toolDisabled {
+			cancelNote = "tool was disabled"
+		} else if presetRequiresApproval && override.GovernancePreset != beforePreset {
+			cancelNote = "tool governance policy changed"
+		}
+		c.gw.cleanupAccountLifecycle(
+			r.Context(),
+			accountID,
+			endpointCleanupActor(r.Context()),
+			cancelNote,
+			func(call PendingCall) bool { return call.AccountRevision < updatedAccount.Revision },
+			toolDisabled || presetRequiresApproval,
+			func(a ApprovalAllowance) bool { return a.Tool == toolName },
+		)
+		if toolDisabled || presetTightenedHighRisk {
+			cleanupCtx, cancel := approvalWriteContext(r.Context())
+			if _, err := c.gw.withdrawAccountRetries(cleanupCtx, accountID, []string{toolName}); err != nil {
+				log.Printf("engine: withdraw retry approvals for tool %q on %q: %v", toolName, accountID, err)
+			}
+			cancel()
+		}
+	}
+	setAccountPolicyHeaders(w, updatedAccount, true)
 	if err := c.gw.refreshAccountTools(r.Context(), accountID); err != nil {
+		// Enforce disables and tightened governance presets immediately against
+		// the cached snapshot even when the upstream provider is unreachable.
+		c.gw.reprojectCachedAccountTools(r.Context(), updatedAccount)
 		writeToolListingError(w, accountID, err, toolPolicySavedNotLive)
 		return
 	}
 	updated, err := c.gw.ListAccountTools(r.Context(), accountID)
 	if err != nil {
+		c.gw.reprojectCachedAccountTools(r.Context(), updatedAccount)
 		writeToolListingError(w, accountID, err, toolPolicySavedNotLive)
 		return
 	}
 	for _, tool := range updated {
 		if tool.Name == toolName {
+			if tool.ConnectionScope == "" {
+				tool.ConnectionScope = accountScopeString(updatedAccount)
+			}
+			if tool.Revision == 0 {
+				tool.Revision = updatedAccount.Revision
+			}
 			writeJSON(w, http.StatusOK, tool)
 			return
 		}
 	}
 	current.Alias, current.Description = override.Alias, override.Description
 	current.GovernancePreset = override.GovernancePreset
+	if current.GovernancePreset == GovernancePresetStandard {
+		current.GovernancePreset = ""
+	}
+	current.ConnectionScope = accountScopeString(updatedAccount)
+	current.Revision = updatedAccount.Revision
 	if req.Enabled != nil {
 		current.Enabled = *req.Enabled
 	}
@@ -172,13 +248,17 @@ func (c *ConsoleAPI) handleToolPolicy(w http.ResponseWriter, r *http.Request) {
 }
 
 type guardrailTestRequest struct {
-	Input                string   `json:"input"`
-	Redact               []string `json:"redact"`
-	MaxResultBytes       int      `json:"maxResultBytes"`
-	DisableInjectionScan bool     `json:"disableInjectionScan"`
+	Input                string          `json:"input"`
+	StructuredContent    json.RawMessage `json:"structuredContent,omitempty"`
+	Redact               []string        `json:"redact"`
+	MaxResultBytes       int             `json:"maxResultBytes"`
+	DisableInjectionScan bool            `json:"disableInjectionScan"`
 }
 
 func (c *ConsoleAPI) handleGuardrailTest(w http.ResponseWriter, r *http.Request) {
+	if _, ok := c.requireConnectionNamespaceAdministrator(w, r); !ok {
+		return
+	}
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -196,23 +276,89 @@ func (c *ConsoleAPI) handleGuardrailTest(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
 		return
 	}
-	result, markers, redactedPatterns := applyGuardsDetailed(mcp.NewToolResultText(req.Input), compileGuards(VirtualConnector{
+	rawStructured := bytes.TrimSpace(req.StructuredContent)
+	hasStructured := len(rawStructured) > 0 && !bytes.Equal(rawStructured, []byte("null"))
+	if hasStructured && !json.Valid(rawStructured) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "structuredContent must be valid JSON"})
+		return
+	}
+	var sample *mcp.CallToolResult
+	inputBytes := len(req.Input)
+	if hasStructured {
+		sample = &mcp.CallToolResult{RawStructuredContent: rawStructured}
+		if req.Input != "" {
+			sample.Content = []mcp.Content{mcp.TextContent{Type: "text", Text: req.Input}}
+		}
+		inputBytes += len(rawStructured)
+	} else {
+		sample = mcp.NewToolResultText(req.Input)
+	}
+	result, markers, redactedPatterns := applyGuardsDetailed(sample, compileGuards(VirtualConnector{
 		Slug: "console-test", Redact: req.Redact, MaxResultBytes: req.MaxResultBytes,
 		DisableInjectionScan: req.DisableInjectionScan,
 	}))
-	var output []string
+	var textParts []string
 	for _, item := range result.Content {
 		if text, ok := getGuardableText(item); ok {
-			output = append(output, text)
+			textParts = append(textParts, text)
 		}
 	}
-	joinedOutput := strings.Join(output, "\n")
-	resp := map[string]any{"output": joinedOutput, "markers": splitMarkers(markers)}
+	joinedText := strings.Join(textParts, "\n")
+	outputBytes := len(joinedText)
+	joinedOutput := joinedText
+
+	var structuredCompact string
+	structuredDropped := false
+	if hasStructured {
+		if result.StructuredContent != nil {
+			if encoded, err := encodeNoEscapeJSON(result.StructuredContent); err == nil {
+				structuredCompact = encoded
+				outputBytes += len(encoded)
+			}
+			var pretty bytes.Buffer
+			enc := json.NewEncoder(&pretty)
+			enc.SetEscapeHTML(false)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(result.StructuredContent); err == nil {
+				prettyStr := strings.TrimSuffix(pretty.String(), "\n")
+				if joinedOutput == "" {
+					joinedOutput = prettyStr
+				} else {
+					joinedOutput = joinedOutput + "\n\n" + prettyStr
+				}
+			}
+		} else {
+			structuredDropped = true
+		}
+	}
+
+	resp := map[string]any{
+		"output":      joinedOutput,
+		"markers":     splitMarkers(markers),
+		"inputBytes":  inputBytes,
+		"outputBytes": outputBytes,
+		"truncated":   hasGuardToken(markers, "truncated"),
+	}
+	if hasStructured {
+		if structuredDropped {
+			resp["structuredDropped"] = true
+		} else {
+			resp["structuredOutput"] = result.StructuredContent
+		}
+	}
 	if len(redactedPatterns) > 0 {
 		resp["redactedPatterns"] = redactedPatterns
 	}
 	if hasGuardToken(markers, "flagged:injection") {
-		if spans := findInjectionMatches(joinedOutput); len(spans) > 0 {
+		spanSource := joinedText
+		if structuredCompact != "" {
+			if spanSource == "" {
+				spanSource = structuredCompact
+			} else {
+				spanSource += "\n" + structuredCompact
+			}
+		}
+		if spans := findInjectionMatchesInRecordedPayload(spanSource); len(spans) > 0 {
 			resp["flaggedSpans"] = spans
 		}
 	}
@@ -231,16 +377,8 @@ func (c *ConsoleAPI) handleLogTriage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil {
+	if err != nil || id < 1 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid call id"})
-		return
-	}
-	rec, actor, ok := c.visibleCallRecord(w, r, id)
-	if !ok {
-		return
-	}
-	if !strings.Contains(rec.Guard, "flagged:injection") {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "call is not flagged for injection"})
 		return
 	}
 	var req struct {
@@ -250,7 +388,30 @@ func (c *ConsoleAPI) handleLogTriage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}
+	unlock := c.lockCallTriage(id)
+	defer unlock()
+	rec, actor, ok := c.visibleCallRecord(w, r, id)
+	if !ok {
+		return
+	}
+	if !hasGuardToken(rec.Guard, flaggedGuardToken) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "call is not flagged for injection"})
+		return
+	}
+	if req.Action != "block" && req.Action != "require_approval" && req.Action != "false_positive" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "action must be block, require_approval, or false_positive"})
+		return
+	}
+	if rec.Triage != "" {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"code":   "already_triaged",
+			"error":  "this flagged call was already triaged; reload the queue",
+			"triage": rec.Triage,
+		})
+		return
+	}
 	var triage string
+	var notLive *notLiveDTO
 	switch req.Action {
 	case "block":
 		account, found := c.store.Account(rec.Account)
@@ -258,14 +419,34 @@ func (c *ConsoleAPI) handleLogTriage(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "connection not found"})
 			return
 		}
+		if rec.AccountIncarnationID != "" &&
+			(account.IncarnationID != rec.AccountIncarnationID || account.OwnerSubject != rec.AccountOwnerSubject) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "connection was deleted or replaced since this flagged call"})
+			return
+		}
 		disabled := appendUnique(account.DisabledTools, rec.Tool)
-		if _, err := c.store.UpdateAccountPolicy(r.Context(), rec.Account, accountPolicyPrecondition(account), AccountPolicyMutation{DisabledTools: &disabled}); err != nil {
+		updatedAccount, err := c.store.UpdateAccountPolicy(r.Context(), rec.Account, accountPolicyPrecondition(account), AccountPolicyMutation{DisabledTools: &disabled})
+		if err != nil {
 			writeAccountPolicyMutationError(w, err, "could not block tool")
 			return
 		}
+		c.gw.cleanupAccountLifecycle(
+			r.Context(),
+			rec.Account,
+			endpointCleanupActor(r.Context()),
+			"tool was disabled",
+			func(call PendingCall) bool { return call.AccountRevision < updatedAccount.Revision },
+			true,
+			func(a ApprovalAllowance) bool { return a.Tool == rec.Tool },
+		)
+		cleanupCtx, cancel := approvalWriteContext(r.Context())
+		if _, err := c.gw.withdrawAccountRetries(cleanupCtx, rec.Account, []string{rec.Tool}); err != nil {
+			log.Printf("engine: withdraw retry approvals for blocked tool %q on %q: %v", rec.Tool, rec.Account, err)
+		}
+		cancel()
 		if _, err := c.gw.ReplaceAccount(r.Context(), rec.Account); err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "tool blocked, but live refresh failed: " + err.Error()})
-			return
+			// The block is saved, and calls refuse it until the tools are listed.
+			notLive = newNotLiveDTO(rec.Account, toolListingFailure(err, r.Context()))
 		}
 		triage = "blocked"
 	case "require_approval":
@@ -279,12 +460,22 @@ func (c *ConsoleAPI) handleLogTriage(w http.ResponseWriter, r *http.Request) {
 		if !c.connectorsSupported(w) {
 			return
 		}
-		if account, found := c.store.Account(rec.Account); found && accountDeliveredOnlyByExactGrant(account) {
+		account, accountFound := c.store.Account(rec.Account)
+		if accountFound && accountDeliveredOnlyByExactGrant(account) {
 			writeApprovalNotSupportedForDelegated(w, r)
+			return
+		}
+		if rec.AccountIncarnationID != "" &&
+			(!accountFound || account.IncarnationID != rec.AccountIncarnationID || account.OwnerSubject != rec.AccountOwnerSubject) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "connection was deleted or replaced since this flagged call"})
 			return
 		}
 		if rec.Connector == "" {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "raw /mcp calls have no connector policy to update"})
+			return
+		}
+		if rec.EndpointKind != "" && rec.EndpointKind != endpointKindConnector {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "only curated link calls can update connector approval policy"})
 			return
 		}
 		connector, exists := c.connStore.VirtualConnector(r.Context(), rec.Connector)
@@ -292,31 +483,66 @@ func (c *ConsoleAPI) handleLogTriage(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "connector no longer exists"})
 			return
 		}
+		if rec.EndpointGeneration != "" && connector.Epoch != rec.EndpointGeneration {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "curated link was deleted or replaced since this flagged call"})
+			return
+		}
 		if !toSet(connector.Tools[rec.Account])[rec.Tool] {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "tool is no longer exposed by that connector"})
 			return
 		}
-		if connector.Approval == nil {
-			connector.Approval = map[string][]string{}
-		}
-		connector.Approval[rec.Account] = appendUnique(connector.Approval[rec.Account], rec.Tool)
-		if err := c.gw.UpsertConnector(r.Context(), connector); err != nil {
+		precondition := ConnectorPrecondition{Generation: connector.Epoch, Revision: connectorRevision(connector)}
+		if _, err := c.gw.RequireConnectorToolApproval(r.Context(), connector.Slug, rec.Account, rec.Tool, precondition); err != nil {
+			if errors.Is(err, ErrConnectorNotFound) || errors.Is(err, ErrConnectorRevision) || errors.Is(err, ErrEndpointGeneration) || errors.Is(err, ErrConnectorToolNotExposed) {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+				return
+			}
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 			return
 		}
 		triage = "approval_required"
 	case "false_positive":
 		triage = "false_positive"
-	default:
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "action must be block, require_approval, or false_positive"})
+	}
+	var saveErr error
+	if cas, ok := c.triage.(AuditTriageCAS); ok {
+		saveErr = cas.SetCallTriageIfUntriaged(r.Context(), id, triage)
+	} else {
+		saveErr = c.triage.SetCallTriage(r.Context(), id, triage)
+	}
+	if errors.Is(saveErr, ErrCallAlreadyTriaged) && triage != "false_positive" {
+		// Another Engine recorded its decision after this one's policy was
+		// applied. The policy stands, so answer for it (Platform logs only what
+		// succeeds) and keep the stricter record. The same decision is already
+		// logged from the other Engine.
+		current, found, err := c.gw.CallDetail(r.Context(), id)
+		switch {
+		case err != nil:
+			saveErr = err
+		case found && current.Triage == triage:
+		case found && current.Triage == "blocked":
+			saveErr = nil
+		default:
+			saveErr = c.triage.SetCallTriage(r.Context(), id, triage)
+		}
+	}
+	if errors.Is(saveErr, ErrCallAlreadyTriaged) {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"code":  "already_triaged",
+			"error": "this flagged call was already triaged; reload the queue",
+		})
 		return
 	}
-	if err := c.triage.SetCallTriage(r.Context(), id, triage); err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+	if saveErr != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": saveErr.Error()})
 		return
 	}
 	rec.Triage = triage
-	writeJSON(w, http.StatusOK, rec)
+	rec.Private = c.callRecordIsPrivate(rec)
+	writeJSON(w, http.StatusOK, struct {
+		CallRecord
+		NotLive *notLiveDTO `json:"notLive,omitempty"`
+	}{rec, notLive})
 }
 
 type portableAccount struct {
@@ -355,6 +581,22 @@ type portableConfig struct {
 	Namespaces []portableNamespace `json:"namespaces,omitempty"`
 }
 
+func writeNamespaceImportError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrNamespaceRevision),
+		errors.Is(err, ErrEndpointGeneration),
+		errors.Is(err, ErrNamespaceNotFound):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "endpoint bundle changed while importing; retry the import"})
+	case errors.Is(err, ErrNamespaceExists),
+		errors.Is(err, ErrEndpointCollision),
+		errors.Is(err, ErrPersonalAccountExposure),
+		errors.Is(err, ErrCallerDelegatedAccountExposure):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+	default:
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+	}
+}
+
 func (c *ConsoleAPI) handlePortableConfig(w http.ResponseWriter, r *http.Request) {
 	if _, ok := c.requireConnectionNamespaceAdministrator(w, r); !ok {
 		return
@@ -365,6 +607,9 @@ func (c *ConsoleAPI) handlePortableConfig(w http.ResponseWriter, r *http.Request
 	}
 	config := portableConfig{Version: 1, Issuer: c.selfURL, Accounts: []portableAccount{}, Connectors: []portableConnector{}}
 	for _, account := range c.store.Accounts() {
+		if account.IsPersonal() || account.CallerDelegated {
+			continue
+		}
 		label := account.Label
 		if label == "" {
 			label = account.Name
@@ -443,6 +688,8 @@ func (c *ConsoleAPI) handlePortableConfigImport(w http.ResponseWriter, r *http.R
 	seenAccounts := map[string]bool{}
 	for i, account := range config.Accounts {
 		account.Name = strings.TrimSpace(account.Name)
+		account.DisplayName = strings.TrimSpace(account.DisplayName)
+		account.URL = strings.TrimSpace(account.URL)
 		if account.Name == "" || slugify(account.Name) != account.Name {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("accounts[%d].name must be a normalized account prefix", i)})
 			return
@@ -452,7 +699,7 @@ func (c *ConsoleAPI) handlePortableConfigImport(w http.ResponseWriter, r *http.R
 			return
 		}
 		seenAccounts[account.Name], knownAccounts[account.Name] = true, true
-		if strings.TrimSpace(account.DisplayName) == "" {
+		if account.DisplayName == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "displayName is required for account " + strconv.Quote(account.Name)})
 			return
 		}
@@ -462,25 +709,60 @@ func (c *ConsoleAPI) handlePortableConfigImport(w http.ResponseWriter, r *http.R
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "connectionNamespace and group must match for account " + strconv.Quote(account.Name)})
 			return
 		}
-		if err := upstreamoauth.ValidateUpstreamURL(strings.TrimSpace(account.URL)); err != nil {
+		if err := upstreamoauth.ValidateUpstreamURL(account.URL); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "account " + strconv.Quote(account.Name) + " must use a valid https URL"})
 			return
 		}
-		if existing, ok := c.store.Account(account.Name); ok &&
-			accountHasStoredCredentials(existing) &&
-			!equalAccountURL(existing.URL, account.URL) {
-			// Portable config intentionally contains no credentials. Never let it
-			// retarget credentials already held by this Engine to another origin or
-			// path; the operator must disconnect/re-authorize the account instead.
-			// Keep the response generic because either URL may itself contain
-			// sensitive query material in a legacy record.
-			writeJSON(w, http.StatusConflict, map[string]string{
-				"error": "cannot change the URL of connected account " + strconv.Quote(account.Name) + "; disconnect it first",
-			})
-			return
+		if existing, ok := c.store.Account(account.Name); ok {
+			if existing.IsPersonal() {
+				writeJSON(w, http.StatusConflict, map[string]string{
+					"error": "cannot import over personal connection " + strconv.Quote(account.Name),
+				})
+				return
+			}
+			if accountHasStoredCredentials(existing) && !equalAccountURL(existing.URL, account.URL) {
+				// Portable config intentionally contains no credentials. Never let it
+				// retarget credentials already held by this Engine to another origin or
+				// path; the operator must disconnect/re-authorize the account instead.
+				// Keep the response generic because either URL may itself contain
+				// sensitive query material in a legacy record.
+				writeJSON(w, http.StatusConflict, map[string]string{
+					"error": "cannot change the URL of connected account " + strconv.Quote(account.Name) + "; disconnect it first",
+				})
+				return
+			}
 		}
+		disabledTools := make([]string, 0, len(account.DisabledTools))
+		seenDisabled := make(map[string]bool, len(account.DisabledTools))
+		for j, rawTool := range account.DisabledTools {
+			tool := strings.TrimSpace(rawTool)
+			if tool == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("accounts[%d].disabledTools[%d] must not be empty", i, j)})
+				return
+			}
+			if !seenDisabled[tool] {
+				seenDisabled[tool] = true
+				disabledTools = append(disabledTools, tool)
+			}
+		}
+		account.DisabledTools = disabledTools
+
 		aliases := map[string]string{}
+		var cleanOverrides map[string]ToolOverride
+		if len(account.ToolOverrides) > 0 {
+			cleanOverrides = make(map[string]ToolOverride, len(account.ToolOverrides))
+		}
 		for tool, override := range account.ToolOverrides {
+			if strings.TrimSpace(tool) == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "tool override name must not be empty for account " + strconv.Quote(account.Name)})
+				return
+			}
+			override.Alias = strings.TrimSpace(override.Alias)
+			override.Description = strings.TrimSpace(override.Description)
+			if len(override.Description) > 8000 {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "description must be at most 8000 bytes for " + account.Name + "/" + tool})
+				return
+			}
 			if override.Alias != "" && !toolAliasPattern.MatchString(override.Alias) {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid alias for " + account.Name + "/" + tool})
 				return
@@ -503,7 +785,16 @@ func (c *ConsoleAPI) handlePortableConfigImport(w http.ResponseWriter, r *http.R
 				writeApprovalNotSupportedForDelegated(w, r)
 				return
 			}
+			override.GovernancePreset = preset
+			if override.Alias != "" || override.Description != "" || override.GovernancePreset != "" {
+				cleanOverrides[tool] = override
+			}
 		}
+		if len(cleanOverrides) == 0 {
+			cleanOverrides = nil
+		}
+		account.ToolOverrides = cleanOverrides
+		config.Accounts[i] = account
 	}
 	seenNamespaces := map[string]bool{}
 	for i, namespace := range config.Namespaces {
@@ -524,13 +815,18 @@ func (c *ConsoleAPI) handlePortableConfigImport(w http.ResponseWriter, r *http.R
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "label is required for namespace " + strconv.Quote(namespace.Slug)})
 			return
 		}
-		for _, account := range normalizedNamespaceAccounts(namespace.Members) {
+		members := normalizedNamespaceAccounts(namespace.Members)
+		for _, account := range members {
 			if !knownAccounts[account] {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "namespace " + strconv.Quote(namespace.Slug) + " references unknown account " + strconv.Quote(account)})
 				return
 			}
+			if existing, found := c.store.Account(account); found && existing.IsPersonal() {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": ErrPersonalAccountExposure.Error() + ": " + strconv.Quote(account)})
+				return
+			}
 		}
-		if name, found := callerDelegatedEndpointMember(c.store, normalizedNamespaceAccounts(namespace.Members)); found {
+		if name, found := callerDelegatedEndpointMember(c.store, members); found {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": ErrCallerDelegatedAccountExposure.Error() + ": " + strconv.Quote(name)})
 			return
 		}
@@ -584,6 +880,30 @@ func (c *ConsoleAPI) handlePortableConfigImport(w http.ResponseWriter, r *http.R
 		if c.refuseCallerDelegatedConnectorPolicy(w, r, connector.Tools, connector.Approval) {
 			return
 		}
+		for _, account := range accountNamesInToolMap(connector.Tools) {
+			if existing, found := c.store.Account(account); found {
+				if existing.IsPersonal() {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": ErrPersonalAccountExposure.Error() + ": " + strconv.Quote(account)})
+					return
+				}
+				if accountDeliveredOnlyByExactGrant(existing) {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": ErrCallerDelegatedAccountExposure.Error() + ": " + strconv.Quote(account)})
+					return
+				}
+			}
+		}
+		for _, account := range accountNamesInToolMap(connector.Approval) {
+			if existing, found := c.store.Account(account); found {
+				if existing.IsPersonal() {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": ErrPersonalAccountExposure.Error() + ": " + strconv.Quote(account)})
+					return
+				}
+				if accountDeliveredOnlyByExactGrant(existing) {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": ErrCallerDelegatedAccountExposure.Error() + ": " + strconv.Quote(account)})
+					return
+				}
+			}
+		}
 		if msg, ok := validateMaxResultBytes(connector.MaxResultBytes); !ok {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
 			return
@@ -597,12 +917,13 @@ func (c *ConsoleAPI) handlePortableConfigImport(w http.ResponseWriter, r *http.R
 	var warnings []string
 	for _, imported := range config.Accounts {
 		update := PortableAccountConfig{
-			Label: strings.TrimSpace(imported.DisplayName), URL: strings.TrimSpace(imported.URL),
+			Label: imported.DisplayName, URL: imported.URL,
 			ReadOnly: imported.ReadOnly, DisabledTools: append([]string(nil), imported.DisabledTools...),
 			ToolOverrides: imported.ToolOverrides,
 		}
 		account, exists := c.store.Account(imported.Name)
 		if exists {
+			before := account
 			// Existing accounts must retain the ownership boundary that is
 			// current at commit time. A portable export has no stable namespace
 			// ID, so replaying its legacy Group against a newer account snapshot
@@ -618,12 +939,70 @@ func (c *ConsoleAPI) handlePortableConfigImport(w http.ResponseWriter, r *http.R
 				switch {
 				case errors.Is(err, ErrConnectAccountURLChanged):
 					writeJSON(w, http.StatusConflict, map[string]string{"error": "cannot change the URL of connected account " + strconv.Quote(imported.Name) + "; disconnect it first"})
-				case errors.Is(err, ErrAccountNotFound):
+				case errors.Is(err, ErrPersonalAccountExposure):
+					writeJSON(w, http.StatusConflict, map[string]string{"error": "cannot import over personal connection " + strconv.Quote(imported.Name)})
+				case errors.Is(err, ErrAccountNotFound), errors.Is(err, ErrAccountPolicyPrecondition):
 					writeJSON(w, http.StatusConflict, map[string]string{"error": "connection changed while importing; retry the import"})
 				default:
 					writeJSON(w, http.StatusBadGateway, map[string]string{"error": "could not update account configuration"})
 				}
 				return
+			}
+			if account.Revision != before.Revision {
+				switchedReadOnly := !before.ReadOnly && account.ReadOnly
+				urlChanged := !equalAccountURL(before.URL, account.URL)
+				var newlyDisabled []string
+				for _, tool := range account.DisabledTools {
+					if !slices.Contains(before.DisabledTools, tool) {
+						newlyDisabled = append(newlyDisabled, tool)
+					}
+				}
+				changedOverrides := map[string]bool{}
+				for tool, beforeVal := range before.ToolOverrides {
+					afterVal, ok := account.ToolOverrides[tool]
+					if !ok || beforeVal != afterVal {
+						changedOverrides[tool] = true
+					}
+				}
+				for tool, afterVal := range account.ToolOverrides {
+					beforeVal, ok := before.ToolOverrides[tool]
+					if !ok || beforeVal != afterVal {
+						changedOverrides[tool] = true
+					}
+				}
+				cancelNote := "connection policy changed"
+				switch {
+				case switchedReadOnly:
+					cancelNote = "connection switched to read-only"
+				case len(newlyDisabled) > 0:
+					cancelNote = "tool was disabled"
+				}
+				revokeAllowances := switchedReadOnly || len(newlyDisabled) > 0 || len(changedOverrides) > 0 || urlChanged
+				c.gw.cleanupAccountLifecycle(
+					r.Context(),
+					account.Name,
+					endpointCleanupActor(r.Context()),
+					cancelNote,
+					func(call PendingCall) bool { return call.AccountRevision < account.Revision },
+					revokeAllowances,
+					func(alw ApprovalAllowance) bool {
+						return urlChanged ||
+							(switchedReadOnly && !c.gw.accountToolIsReadOnly(account, alw.Tool)) ||
+							slices.Contains(account.DisabledTools, alw.Tool) ||
+							changedOverrides[alw.Tool]
+					},
+				)
+			}
+			if c.store.Token(account.Name) != "" || c.store.RefreshToken(account.Name) != "" {
+				if _, err := c.gw.ReplaceAccount(r.Context(), account.Name); err != nil {
+					warnings = append(warnings, account.Name+": "+err.Error())
+				}
+			} else {
+				current, ok := c.store.Account(account.Name)
+				if ok {
+					c.gw.removeAccountLive(current.Name, current.IncarnationID)
+					c.gw.RefreshConnectors(r.Context())
+				}
 			}
 		} else {
 			group := strings.TrimSpace(imported.ConnectionNamespace)
@@ -648,21 +1027,9 @@ func (c *ConsoleAPI) handlePortableConfigImport(w http.ResponseWriter, r *http.R
 				}
 				return
 			}
-			var found bool
-			account, found = c.store.Account(imported.Name)
-			if !found {
+			if _, found := c.store.Account(imported.Name); !found {
 				writeJSON(w, http.StatusBadGateway, map[string]string{"error": "account could not be read after import"})
 				return
-			}
-		}
-		if c.store.Token(account.Name) != "" || c.store.RefreshToken(account.Name) != "" {
-			if _, err := c.gw.ReplaceAccount(r.Context(), account.Name); err != nil {
-				warnings = append(warnings, account.Name+": "+err.Error())
-			}
-		} else {
-			current, ok := c.store.Account(account.Name)
-			if ok {
-				c.gw.RemoveAccount(account.Name, current.IncarnationID)
 			}
 		}
 	}
@@ -679,14 +1046,14 @@ func (c *ConsoleAPI) handlePortableConfigImport(w http.ResponseWriter, r *http.R
 				Generation: current.Epoch,
 				Revision:   current.Revision,
 			}); err != nil {
-				writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+				writeNamespaceImportError(w, err)
 				return
 			}
 		} else {
 			if _, err := c.gw.CreateNamespace(r.Context(), Namespace{
 				Slug: imported.Slug, Label: strings.TrimSpace(imported.Label), Accounts: members,
 			}); err != nil {
-				writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+				writeNamespaceImportError(w, err)
 				return
 			}
 		}
@@ -697,7 +1064,7 @@ func (c *ConsoleAPI) handlePortableConfigImport(w http.ResponseWriter, r *http.R
 			Record: imported.Record, MaxResultBytes: imported.MaxResultBytes, Redact: imported.Redact,
 			DisableInjectionScan: imported.DisableInjectionScan,
 		}); err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			writeConnectorMutationError(w, err)
 			return
 		}
 	}

@@ -205,3 +205,76 @@ func TestApprovalDecisionActorDoesNotTrustRawPlatformIdentityHeaders(t *testing.
 		t.Fatalf("raw platform actor = %q, want platform-admin", got)
 	}
 }
+
+func TestCopyPendingCallDeepCopiesArgsAndAnnotations(t *testing.T) {
+	s := lifecycleFileStore(t)
+	readOnly := false
+	p := lifecyclePending("deep-copy", time.Now().Add(time.Minute))
+	p.Args = map[string]any{"nested": map[string]any{"key": "original"}, "list": []any{"a"}}
+	p.Annotations = &ToolHints{ReadOnly: &readOnly}
+	if err := s.LogPending(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	got, found, err := s.ApprovalCall(context.Background(), "deep-copy")
+	if err != nil || !found {
+		t.Fatalf("ApprovalCall = found=%v err=%v", found, err)
+	}
+	got.Args["nested"].(map[string]any)["key"] = "mutated"
+	got.Args["list"].([]any)[0] = "mutated"
+	*got.Annotations.ReadOnly = true
+
+	stored, _, _ := s.ApprovalCall(context.Background(), "deep-copy")
+	if stored.Args["nested"].(map[string]any)["key"] != "original" || stored.Args["list"].([]any)[0] != "a" {
+		t.Fatalf("store Args mutated through returned copy: %+v", stored.Args)
+	}
+	if stored.Annotations == nil || stored.Annotations.ReadOnly == nil || *stored.Annotations.ReadOnly {
+		t.Fatalf("store Annotations mutated through returned copy: %+v", stored.Annotations)
+	}
+}
+
+type failingReadApprovalStore struct{ *FileStore }
+
+func (failingReadApprovalStore) ApprovalCall(context.Context, string) (PendingCall, bool, error) {
+	return PendingCall{}, false, errors.New("read failed")
+}
+
+func TestFinishWaitDropsWaiterOnReadError(t *testing.T) {
+	base := lifecycleFileStore(t)
+	g := NewGateway(failingReadApprovalStore{FileStore: base}, server.NewMCPServer("test", "0.0.0", server.WithToolCapabilities(true)))
+	ch := g.registerWait("read-err-id")
+	approved, reason := g.finishWait(context.Background(), "read-err-id", ch, ApprovalCancelled)
+	if approved || reason != "unavailable" {
+		t.Fatalf("finishWait = (%v, %q), want (false, unavailable)", approved, reason)
+	}
+	g.approveMu.Lock()
+	_, leaked := g.approveCh["read-err-id"]
+	g.approveMu.Unlock()
+	if leaked {
+		t.Fatal("finishWait leaked waiter entry on read error")
+	}
+}
+
+func TestPendingClientApprovalsReturnsOldestFirst(t *testing.T) {
+	s := lifecycleFileStore(t)
+	g := NewGateway(s, server.NewMCPServer("test", "0.0.0", server.WithToolCapabilities(true)))
+	now := time.Now()
+	first := lifecyclePending("oldest", now.Add(time.Minute))
+	first.TS = now.Add(-20 * time.Second)
+	first.CallerSubject = "agt_worker"
+	second := lifecyclePending("newest", now.Add(time.Minute))
+	second.TS = now.Add(-5 * time.Second)
+	second.CallerSubject = "agt_worker"
+	if err := s.LogPending(context.Background(), first); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.LogPending(context.Background(), second); err != nil {
+		t.Fatal(err)
+	}
+	got, err := g.PendingClientApprovals(context.Background(), "agt_worker")
+	if err != nil || len(got) != 2 {
+		t.Fatalf("PendingClientApprovals = %+v, %v", got, err)
+	}
+	if got[0].ID != "oldest" || got[1].ID != "newest" {
+		t.Fatalf("order = [%s %s], want oldest-first [oldest newest]", got[0].ID, got[1].ID)
+	}
+}

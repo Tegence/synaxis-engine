@@ -45,6 +45,8 @@ func (c *ConsoleAPI) handleControlMemberSkills(w http.ResponseWriter, r *http.Re
 			code, status = controlCodeForbidden, http.StatusForbidden
 		case errors.Is(err, ErrLibraryMemberSkillConflict):
 			code, status = controlCodeRevisionMismatch, http.StatusConflict
+		case errors.Is(err, ErrLibrarySkillGrantExists):
+			code, status = controlCodeAlreadyExists, http.StatusConflict
 		}
 		writeControlProblem(w, status, code, "skill operation could not be completed")
 		return

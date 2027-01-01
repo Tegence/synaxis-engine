@@ -1,10 +1,30 @@
 package engine
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 )
+
+const controlActorLabelHeader = "X-Synaxis-Actor-Label"
+
+func controlActorDisplayName(r *http.Request) string {
+	values := r.Header.Values(controlActorLabelHeader)
+	if len(values) != 1 || len(values[0]) == 0 || len(values[0]) > 256 {
+		return ""
+	}
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(values[0])
+	if err != nil {
+		return ""
+	}
+	label := string(raw)
+	if !collaborationSingleLineText(label, 160) {
+		return ""
+	}
+	return strings.TrimSpace(label)
+}
 
 type collaborationEnvelope struct {
 	LibraryCollaborationRequest
@@ -111,5 +131,5 @@ func (c *ConsoleAPI) handleControlLibraryCollaboration(w http.ResponseWriter, r 
 		return
 	}
 
-	c.serveCollaboration(w, r, LibraryCollaborationActor{Kind: "admin", Ref: actor.UserID})
+	c.serveCollaboration(w, r, LibraryCollaborationActor{Kind: "admin", Ref: actor.UserID, DisplayName: controlActorDisplayName(r)})
 }

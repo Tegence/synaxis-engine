@@ -344,3 +344,191 @@ func TestBrowserRuntimePrivateApprovalDoesNotNotifySharedChannels(t *testing.T) 
 	case <-time.After(100 * time.Millisecond):
 	}
 }
+
+func TestFileBrowserRuntimeRevocationCancelsPendingApprovals(t *testing.T) {
+	testBrowserRuntimeRevocationCancelsPendingApprovals(t, newLibraryFileStore(t))
+}
+
+func TestPgBrowserRuntimeRevocationCancelsPendingApprovals(t *testing.T) {
+	testBrowserRuntimeRevocationCancelsPendingApprovals(t, newPgConnectionsStore(t))
+}
+
+func testBrowserRuntimeRevocationCancelsPendingApprovals(t *testing.T, store browserRuntimeTestStore) {
+	openPending := func(t *testing.T, website bool) (*browserRuntimeFixture, string, string) {
+		t.Helper()
+		f := newBrowserRuntimeFixtureWithWebsite(t, store, website)
+		f.grant("approval")
+		if rows, err := f.store.LinkedAccounts(t.Context(), "usr_alice"); err == nil {
+			for _, a := range rows {
+				if a.ID == f.account.ID {
+					f.account = a
+				}
+			}
+		}
+		if _, code := f.call("open", BrowserAction{Operation: "open"}); code != http.StatusOK {
+			t.Fatalf("open: %d", code)
+		}
+		snap, code := f.call("snapshot", BrowserAction{Operation: "snapshot"})
+		if code != http.StatusOK || snap.Snapshot == nil {
+			t.Fatalf("snapshot: %d %+v", code, snap)
+		}
+		action := BrowserAction{Operation: "click", Snapshot: snap.Snapshot.ID, Element: 1}
+		pending, code := f.call("action", action)
+		if code != http.StatusOK || pending.Status != "pending" || pending.ApprovalID == "" {
+			t.Fatalf("park approval: %d %+v", code, pending)
+		}
+		return f, browserRunID(f.execution, f.account.ID), pending.ApprovalID
+	}
+
+	assertCancelledAndState := func(t *testing.T, f *browserRuntimeFixture, runID, approvalID, wantRunState string) {
+		t.Helper()
+		p, found, err := f.store.ApprovalCall(t.Context(), approvalID)
+		if err != nil || !found || p.Status != ApprovalCancelled {
+			t.Fatalf("approval = %+v found=%v err=%v, want cancelled", p, found, err)
+		}
+		rows, err := f.store.BrowserRuns(t.Context())
+		if err != nil {
+			t.Fatalf("BrowserRuns: %v", err)
+		}
+		for _, r := range rows {
+			if r.ID == runID {
+				if r.State != wantRunState {
+					t.Fatalf("run state = %q, want %q", r.State, wantRunState)
+				}
+				return
+			}
+		}
+		t.Fatalf("run %s not found", runID)
+	}
+
+	t.Run("grant_revoke", func(t *testing.T) {
+		f, runID, approvalID := openPending(t, false)
+		w := f.request(BrowserControlRequest{Operation: "revoke", Revision: f.account.Revision})
+		if w.Code != http.StatusOK {
+			t.Fatalf("revoke: %d %s", w.Code, w.Body.String())
+		}
+		assertCancelledAndState(t, f, runID, approvalID, "closed")
+	})
+
+	t.Run("grant_replace", func(t *testing.T) {
+		f, runID, approvalID := openPending(t, false)
+		f.grant("read")
+		assertCancelledAndState(t, f, runID, approvalID, "closed")
+	})
+
+	t.Run("website_disconnect", func(t *testing.T) {
+		f, runID, approvalID := openPending(t, true)
+		f.c.actorVerifier, _, _ = newActorVerifier(t)
+		req := httptest.NewRequest(http.MethodPost, "/control/v1/website-accounts/"+f.account.ID+"/disconnect", strings.NewReader(`{"revision":`+jsonInt(f.account.Revision)+`}`))
+		req.SetPathValue("accountId", f.account.ID)
+		req = req.WithContext(withPlatformActor(req.Context(), PlatformActor{UserID: "usr_alice", Role: "owner"}))
+		w := httptest.NewRecorder()
+		f.c.websiteAccountHandler(controlWire, true)(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("disconnect: %d %s", w.Code, w.Body.String())
+		}
+		assertCancelledAndState(t, f, runID, approvalID, "closed")
+	})
+
+	t.Run("website_remove", func(t *testing.T) {
+		f, runID, approvalID := openPending(t, true)
+		f.c.actorVerifier, _, _ = newActorVerifier(t)
+		req := httptest.NewRequest(http.MethodDelete, "/control/v1/website-accounts/"+f.account.ID, strings.NewReader(`{"revision":`+jsonInt(f.account.Revision)+`}`))
+		req.SetPathValue("accountId", f.account.ID)
+		req = req.WithContext(withPlatformActor(req.Context(), PlatformActor{UserID: "usr_alice", Role: "owner"}))
+		w := httptest.NewRecorder()
+		f.c.websiteAccountHandler(controlWire, false)(w, req)
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("remove: %d %s", w.Code, w.Body.String())
+		}
+		assertCancelledAndState(t, f, runID, approvalID, "closed")
+	})
+
+	t.Run("mcp_client_revoke", func(t *testing.T) {
+		f, runID, approvalID := openPending(t, false)
+		f.c.actorVerifier, _, _ = newActorVerifier(t)
+		req := httptest.NewRequest(http.MethodPost, "/control/v1/mcp-clients/"+f.client.ID+"/revoke", strings.NewReader(`{"revision":`+jsonInt(f.client.Revision)+`}`))
+		req.SetPathValue("id", f.client.ID)
+		req = req.WithContext(withPlatformActor(req.Context(), PlatformActor{UserID: "usr_alice", Role: "owner"}))
+		w := httptest.NewRecorder()
+		f.c.serveMCPClientRevoke(w, req, controlWire)
+		if w.Code != http.StatusOK {
+			t.Fatalf("client revoke: %d %s", w.Code, w.Body.String())
+		}
+		assertCancelledAndState(t, f, runID, approvalID, "closed")
+	})
+
+	t.Run("stop_failure_still_cancels_approvals", func(t *testing.T) {
+		f, runID, approvalID := openPending(t, false)
+		f.p.failure = "running"
+		w := f.request(BrowserControlRequest{Operation: "revoke", Revision: f.account.Revision})
+		if w.Code != http.StatusOK {
+			t.Fatalf("revoke with stop failure: %d %s", w.Code, w.Body.String())
+		}
+		assertCancelledAndState(t, f, runID, approvalID, "closing")
+	})
+}
+
+func TestBrowserRuntimeRevokeAfterParentDriftAndPreviousMode(t *testing.T) {
+	store := newLibraryFileStore(t)
+	f := newBrowserRuntimeFixture(t, store)
+
+	// Initial grant returns empty previousMode.
+	w := f.request(BrowserControlRequest{Operation: "grant", Revision: f.account.Revision, Mode: "read"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("initial grant: %d %s", w.Code, w.Body.String())
+	}
+	var res BrowserControlResult
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || res.PreviousMode != "" {
+		t.Fatalf("initial grant result = %+v err=%v", res, err)
+	}
+
+	// Upgrade read -> automatic reports previousMode="read".
+	rows, _ := store.LinkedAccounts(t.Context(), "usr_alice")
+	f.account = rows[0]
+	w = f.request(BrowserControlRequest{Operation: "grant", Revision: f.account.Revision, Mode: "automatic"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("upgrade grant: %d %s", w.Code, w.Body.String())
+	}
+	res = BrowserControlResult{}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || res.PreviousMode != "read" {
+		t.Fatalf("upgrade grant result = %+v err=%v, want previousMode=read", res, err)
+	}
+
+	// Simulate parent connection URL drift; granting must fail, revoking must still succeed.
+	rows, _ = store.LinkedAccounts(t.Context(), "usr_alice")
+	f.account = rows[0]
+	drifted := f.parent
+	drifted.URL = "https://other.example/mcp"
+	if _, err := store.MutateLinkedAccount(t.Context(), f.parent.Name, f.account.ID, "usr_alice", f.account.Revision, accountPolicyPrecondition(f.parent), LinkedAccountMutation{
+		BrowserGrant: &BrowserAccountGrant{ID: "bgrant_drift", ClientID: f.client.ID, Subject: f.client.Subject, ClientEpoch: f.client.Epoch, CredentialRevision: f.account.CredentialRevision, Mode: "read", CreatedAt: time.Now().UTC()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ = store.LinkedAccounts(t.Context(), "usr_alice")
+	f.account = rows[0]
+	if _, err := mutateLinkedAccount(f.account, drifted, LinkedAccountMutation{
+		BrowserGrant: &BrowserAccountGrant{ID: "bgrant_new", ClientID: f.client.ID, Subject: f.client.Subject, ClientEpoch: f.client.Epoch, CredentialRevision: f.account.CredentialRevision, Mode: "automatic", CreatedAt: time.Now().UTC()},
+	}); err == nil {
+		t.Fatal("grant succeeded despite drifted parent boundary")
+	}
+	revoked, err := mutateLinkedAccount(f.account, drifted, LinkedAccountMutation{RevokeBrowserClient: f.client.ID, RevokeBrowserSubject: f.client.Subject})
+	if err != nil || len(revoked.BrowserGrants) != 0 {
+		t.Fatalf("revoke after parent drift failed: grants=%+v err=%v", revoked.BrowserGrants, err)
+	}
+
+	// HTTP revoke reports previousMode of the removed grant.
+	w = f.request(BrowserControlRequest{Operation: "revoke", Revision: f.account.Revision})
+	if w.Code != http.StatusOK {
+		t.Fatalf("http revoke: %d %s", w.Code, w.Body.String())
+	}
+	res = BrowserControlResult{}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || res.PreviousMode != "read" {
+		t.Fatalf("http revoke result = %+v err=%v, want previousMode=read", res, err)
+	}
+}
+
+func jsonInt(n int64) string {
+	raw, _ := json.Marshal(n)
+	return string(raw)
+}

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func exerciseLibraryChatArtifacts(t *testing.T, store LibraryStore, chats LibraryChatArtifactStore, owner, other MCPClient, legacy func(string), revoke func()) LibraryChatSaveResult {
@@ -66,8 +67,8 @@ func exerciseLibraryChatArtifacts(t *testing.T, store LibraryStore, chats Librar
 	if err != nil || len(runPage.Runs) != 1 || runPage.Runs[0].ID != artifact.RunID {
 		t.Fatalf("chat provenance leaked into Library runs: %+v %v", runPage, err)
 	}
-	if _, err := store.CreateLibraryArtifactGrant(ctx, LibraryArtifactGrant{ArtifactID: reply.ID, ArtifactVersionID: replyV.ID, ArtifactVersionDigest: replyV.Digest, AgentSurfaceID: other.ID, CreatedBy: owner.Subject}); err != nil {
-		t.Fatal(err)
+	if _, err := store.CreateLibraryArtifactGrant(ctx, LibraryArtifactGrant{ArtifactID: reply.ID, ArtifactVersionID: replyV.ID, ArtifactVersionDigest: replyV.Digest, AgentSurfaceID: other.ID, CreatedBy: owner.Subject}); !errors.Is(err, ErrLibraryArtifactNotFound) {
+		t.Fatalf("chat reply grant should be refused with ErrLibraryArtifactNotFound, got %v", err)
 	}
 	granted, err := store.LibraryMCPClientArtifactPage(ctx, other, LibraryMCPClientArtifactCursor{}, 10)
 	if err != nil || len(granted.Artifacts) != 0 {
@@ -87,6 +88,13 @@ func exerciseLibraryChatArtifacts(t *testing.T, store LibraryStore, chats Librar
 	wrong.Subject = other.Subject
 	if _, err := chats.SaveLibraryChatReply(ctx, wrong); !errors.Is(err, ErrLibraryArtifactNotFound) {
 		t.Fatalf("wrong owner saved reply: %v", err)
+	}
+	for _, badTitle := range []string{"", "   ", "Brief\nLine", "Brief\x00Null", "Brief\u202eexe", "Line\u2028break", "Line\u2029break"} {
+		bad := request
+		bad.Title = badTitle
+		if _, err := chats.SaveLibraryChatReply(ctx, bad); err == nil {
+			t.Fatalf("unsafe title accepted: %q", badTitle)
+		}
 	}
 	// A response-lost retry or two tabs clicking Save can create only one copy.
 	var wg sync.WaitGroup
@@ -173,7 +181,7 @@ func exerciseLibraryChatArtifacts(t *testing.T, store LibraryStore, chats Librar
 		t.Fatalf("revoked surface replayed save: %v", err)
 	}
 	cards, saved, err = chats.LibraryChatArtifactCards(ctx, reply.ID, replyV.ID, []string{owner.ID})
-	if len(cards) != 0 || saved != nil {
+	if err != nil || len(cards) != 0 || saved != nil {
 		t.Fatalf("revoked surface leaked cards: %+v %+v %v", cards, saved, err)
 	}
 	if count, err := chats.ClassifyLibraryChatReplies(ctx, refs); err != nil || count != 0 {
@@ -508,5 +516,118 @@ func TestControlLibraryCombinedSubjectsCannotReadChatReplies(t *testing.T) {
 	}
 	if response := request(platformServiceActorID, "service", base+"/"+visible.ID+"/versions/"+version.ID, union); response.Code != http.StatusNotFound {
 		t.Fatal("revoked agent artifact still readable")
+	}
+}
+
+func TestChatReplyGrantsRefusedAcrossStoreControlAndConsole(t *testing.T) {
+	mux, store, key, now, _ := newHostedControlConsole(t)
+	ctx := context.Background()
+	owner := newAuthoringLeaseMCPClient(t, store, "usr_chat_grant_owner")
+	recipient := newAuthoringLeaseMCPClient(t, store, "usr_chat_grant_recipient")
+	_, reply, replyV, err := store.CreateLibraryMCPClientArtifactWithInitialVersion(
+		ctx,
+		owner,
+		LibraryArtifact{Title: "Private chat reply", Origin: LibraryArtifactOriginAgentDirect, ContentKind: LibraryContentChatReply},
+		LibraryArtifactVersion{Format: "markdown", Body: "Private reply body"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateLibraryArtifactGrant(ctx, LibraryArtifactGrant{
+		ArtifactID: reply.ID, ArtifactVersionID: replyV.ID, ArtifactVersionDigest: replyV.Digest,
+		AgentSurfaceID: recipient.ID, CreatedBy: "usr_owner",
+	}); !errors.Is(err, ErrLibraryArtifactNotFound) {
+		t.Fatalf("FileStore.CreateLibraryArtifactGrant err=%v, want ErrLibraryArtifactNotFound", err)
+	}
+	controlBody := `{"recipientClientId":"` + recipient.ID + `","versionId":"` + replyV.ID + `","digest":"` + replyV.Digest + `"}`
+	if resp := hostedNamespaceRequestWithHeaders(t, mux, key, now, "usr_owner", "owner", http.MethodPost, "/control/v1/library/artifacts/"+reply.ID+"/grants", controlBody, nil); resp.Code != http.StatusNotFound {
+		t.Fatalf("control POST grant status=%d body=%s, want 404", resp.Code, resp.Body.String())
+	}
+	if resp := hostedNamespaceRequestWithHeaders(t, mux, key, now, "usr_owner", "owner", http.MethodGet, "/api/library/artifacts/"+reply.ID+"/grants", "", nil); resp.Code != http.StatusNotFound {
+		t.Fatalf("console GET grants status=%d body=%s, want 404", resp.Code, resp.Body.String())
+	}
+	consoleBody := `{"artifactVersionId":"` + replyV.ID + `","agentSurfaceId":"` + recipient.ID + `"}`
+	if resp := hostedNamespaceRequestWithHeaders(t, mux, key, now, "usr_owner", "owner", http.MethodPost, "/api/library/artifacts/"+reply.ID+"/grants", consoleBody, nil); resp.Code != http.StatusNotFound {
+		t.Fatalf("console POST grant status=%d body=%s, want 404", resp.Code, resp.Body.String())
+	}
+	grants, err := store.LibraryArtifactGrants(ctx, reply.ID)
+	if err != nil || len(grants) != 0 {
+		t.Fatalf("grants=%+v err=%v, want empty", grants, err)
+	}
+}
+
+func TestLibraryChatSaveMissingTargetReturnsNotFound(t *testing.T) {
+	ctx := context.Background()
+	store := newLibraryFileStore(t)
+	owner := newAuthoringLeaseMCPClient(t, store, "usr_chat_missing_owner")
+	_, reply, replyV, err := store.CreateLibraryMCPClientArtifactWithInitialVersion(
+		ctx,
+		owner,
+		LibraryArtifact{Title: "Reply", Origin: LibraryArtifactOriginAgentDirect, ContentKind: LibraryContentChatReply},
+		LibraryArtifactVersion{Format: LibraryArtifactFormatMarkdown, Body: "Reply body"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := LibraryChatSaveRequest{
+		LibraryChatReplyReference: LibraryChatReplyReference{
+			ArtifactID: reply.ID, ArtifactVersionID: replyV.ID,
+			AgentSurfaceID: owner.ID, Subject: owner.Subject,
+		},
+		Title: "Saved reply",
+	}
+	saved, err := store.SaveLibraryChatReply(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DeleteLibraryArtifact(ctx, saved.Artifact.ArtifactID); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an orphaned chat-save record pointing at a missing target artifact.
+	store.mu.Lock()
+	store.libraryChatSaves = append(store.libraryChatSaves, &libraryChatSaveRecord{
+		SourceArtifactID: reply.ID, SourceVersionID: replyV.ID,
+		ArtifactID: "libart_deleted", ArtifactVersionID: "libav_deleted",
+	})
+	store.mu.Unlock()
+	if _, err := store.SaveLibraryChatReply(ctx, req); !errors.Is(err, ErrLibraryArtifactNotFound) {
+		t.Fatalf("orphaned save replay err=%v, want ErrLibraryArtifactNotFound", err)
+	}
+}
+
+func TestLibraryChatReplyCannotBeReviewedOrPublished(t *testing.T) {
+	ctx := context.Background()
+	store := newLibraryFileStore(t)
+	owner := newAuthoringLeaseMCPClient(t, store, "usr_chat_pub_owner")
+	_, reply, replyV, err := store.CreateLibraryMCPClientArtifactWithInitialVersion(
+		ctx,
+		owner,
+		LibraryArtifact{Title: "Private reply", Origin: LibraryArtifactOriginAgentDirect, ContentKind: LibraryContentChatReply},
+		LibraryArtifactVersion{Format: LibraryArtifactFormatMarkdown, Body: "Private reply body"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReviewLibraryArtifactVersion(ctx, reply.ID, replyV.ID, LibraryRedactionApproved, "reviewer", time.Now().UTC()); !errors.Is(err, ErrLibraryArtifactNotFound) {
+		t.Fatalf("review chat reply err=%v, want ErrLibraryArtifactNotFound", err)
+	}
+	if _, err := store.LibraryPublicationCandidate(ctx, reply.ID); !errors.Is(err, ErrLibraryArtifactNotFound) {
+		t.Fatalf("publication candidate on chat reply err=%v, want ErrLibraryArtifactNotFound", err)
+	}
+	if _, err := store.ClaimLibraryPublicationCandidate(ctx, reply.ID, replyV.ID, replyV.Digest); !errors.Is(err, ErrLibraryArtifactNotFound) {
+		t.Fatalf("publication claim on chat reply err=%v, want ErrLibraryArtifactNotFound", err)
+	}
+
+	blank, blankV, err := store.CreateLibraryArtifactWithInitialVersion(ctx, LibraryArtifact{
+		Title: "Whitespace only", Origin: LibraryArtifactOriginHuman, CreatedBy: "usr_chat_pub_owner",
+	}, LibraryArtifactVersion{Format: LibraryArtifactFormatMarkdown, Body: "   \n\t  "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReviewLibraryArtifactVersion(ctx, blank.ID, blankV.ID, LibraryRedactionApproved, "reviewer", time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LibraryPublicationCandidate(ctx, blank.ID); !errors.Is(err, ErrLibraryPublicationNotReady) {
+		t.Fatalf("whitespace-only publication candidate err=%v, want ErrLibraryPublicationNotReady", err)
 	}
 }

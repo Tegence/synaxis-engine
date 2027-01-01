@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const libraryMemoryColumns = `id,kind,state,trust,agent_surface_id,current_version_id,current_version_digest,created_by,created_at,updated_at,expires_at,review_after,reviewed_by,reviewed_at,superseded_by_memory_id`
@@ -124,6 +126,10 @@ func (s *PgStore) scanLibraryMemoryGrant(row libraryRowScanner) (LibraryMemoryGr
 }
 
 func (s *PgStore) LibraryConsoleMemoryPage(ctx context.Context, cursor LibraryConsolePageCursor, limit int) (LibraryConsoleMemoryPage, error) {
+	return s.LibraryConsoleFilteredMemoryPage(ctx, cursor, limit, LibraryMemoryFilterAll, time.Now().UTC())
+}
+
+func (s *PgStore) LibraryConsoleFilteredMemoryPage(ctx context.Context, cursor LibraryConsolePageCursor, limit int, filter LibraryMemoryListFilter, now time.Time) (LibraryConsoleMemoryPage, error) {
 	if err := validateLibraryConsolePageCursor(cursor); err != nil {
 		return LibraryConsoleMemoryPage{}, err
 	}
@@ -131,17 +137,53 @@ func (s *PgStore) LibraryConsoleMemoryPage(ctx context.Context, cursor LibraryCo
 	if err != nil {
 		return LibraryConsoleMemoryPage{}, err
 	}
+	if !validLibraryMemoryListFilter(filter) {
+		return LibraryConsoleMemoryPage{}, errors.New("invalid library memory filter")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
 	var afterTimestamp *time.Time
 	if !cursor.Timestamp.IsZero() {
 		ts := cursor.Timestamp.UTC()
 		afterTimestamp = &ts
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+prefixedLibraryMemoryColumns("m")+`,v.content
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return LibraryConsoleMemoryPage{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	var reviewCount int
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*)
+FROM narthex_library_memories
+WHERE (expires_at IS NULL OR expires_at>$1)
+  AND (state IN ('proposed','disputed') OR (state='active' AND review_after IS NOT NULL AND review_after<=$1))`, now).Scan(&reviewCount); err != nil {
+		return LibraryConsoleMemoryPage{}, err
+	}
+
+	filterClause := ""
+	args := []any{afterTimestamp, cursor.ID, limit + 1}
+	switch filter {
+	case LibraryMemoryFilterActive:
+		filterClause = ` AND m.state='active' AND (m.expires_at IS NULL OR m.expires_at>$4)`
+		args = append(args, now)
+	case LibraryMemoryFilterReview:
+		filterClause = ` AND (m.expires_at IS NULL OR m.expires_at>$4) AND (m.state IN ('proposed','disputed') OR (m.state='active' AND m.review_after IS NOT NULL AND m.review_after<=$4))`
+		args = append(args, now)
+	case LibraryMemoryFilterHistory:
+		filterClause = ` AND (m.state IN ('superseded','expired') OR (m.expires_at IS NOT NULL AND m.expires_at<=$4))`
+		args = append(args, now)
+	}
+
+	rows, err := tx.Query(ctx, `SELECT `+prefixedLibraryMemoryColumns("m")+`,v.content
 FROM narthex_library_memories m
 JOIN narthex_library_memory_versions v ON v.memory_id=m.id AND v.id=m.current_version_id AND v.digest=m.current_version_digest
-WHERE ($1::timestamptz IS NULL OR m.updated_at<$1 OR (m.updated_at=$1 AND m.id COLLATE "C"<$2))
+WHERE ($1::timestamptz IS NULL OR m.updated_at<$1 OR (m.updated_at=$1 AND m.id COLLATE "C"<$2))`+filterClause+`
 ORDER BY m.updated_at DESC,m.id COLLATE "C" DESC
-LIMIT $3`, afterTimestamp, cursor.ID, limit+1)
+LIMIT $3`, args...)
 	if err != nil {
 		return LibraryConsoleMemoryPage{}, err
 	}
@@ -162,25 +204,75 @@ LIMIT $3`, afterTimestamp, cursor.ID, limit+1)
 	if err := rows.Err(); err != nil {
 		return LibraryConsoleMemoryPage{}, err
 	}
-	page := LibraryConsoleMemoryPage{Memories: make([]LibraryMemory, 0, min(len(rawItems), limit))}
+	page := LibraryConsoleMemoryPage{
+		Memories:    make([]LibraryMemory, 0, min(len(rawItems), limit)),
+		ReviewCount: reviewCount,
+		Contents:    make(map[string]string, min(len(rawItems), limit)),
+	}
 	if len(rawItems) > limit {
 		last := rawItems[limit-1].memory.memory
 		page.NextCursor = LibraryConsolePageCursor{Timestamp: last.UpdatedAt, ID: last.ID}
 		rawItems = rawItems[:limit]
 	}
 	for _, raw := range rawItems {
+		// One unreadable row must not hide every other memory: like FileStore,
+		// list it without the text that could not be read.
 		memory, err := s.decodeLibraryMemory(raw.memory)
 		if err != nil {
-			return LibraryConsoleMemoryPage{}, err
+			slog.Error("library memory row unreadable", "memory", raw.memory.memory.ID, "error", err)
+			raw.memory.createdBy, raw.memory.reviewedBy = "", ""
+			if memory, err = s.decodeLibraryMemory(raw.memory); err != nil {
+				return LibraryConsoleMemoryPage{}, err
+			}
 		}
-		content, err := s.decryptLibraryText("memory version", memory.CurrentVersionID, "content", raw.encryptedContent)
-		if err != nil {
-			return LibraryConsoleMemoryPage{}, err
+		if content, err := s.decryptLibraryText("memory version", memory.CurrentVersionID, "content", raw.encryptedContent); err != nil {
+			slog.Error("library memory preview unreadable", "memory", memory.ID, "error", err)
+		} else {
+			memory.Preview = libraryMemoryPreview(content)
+			page.Contents[memory.ID] = content
 		}
-		memory.Preview = libraryMemoryPreview(content)
 		page.Memories = append(page.Memories, memory)
 	}
 	return page, nil
+}
+
+func (s *PgStore) LibraryMemoryActiveForSurface(ctx context.Context, agentSurfaceID string, limit int, now time.Time) (LibraryMemoryActiveSet, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+prefixedLibraryMemoryColumns("m")+`,v.id,v.memory_id,v.version_number,v.content,v.digest,v.source_run_id,v.source_artifact_id,v.source_artifact_version_id,v.source_digest,v.created_by,v.created_at,
+  (SELECT COUNT(*) FROM narthex_library_memory_grants g WHERE g.memory_id=m.id AND g.revoked_at IS NULL)
+FROM narthex_library_memories m
+JOIN narthex_library_memory_versions v ON v.memory_id=m.id AND v.id=m.current_version_id AND v.digest=m.current_version_digest
+WHERE m.agent_surface_id=$1 AND m.state='active' AND (m.expires_at IS NULL OR m.expires_at>$2)
+ORDER BY m.updated_at DESC,m.id COLLATE "C" DESC
+LIMIT $3`, agentSurfaceID, now.UTC(), limit+1)
+	if err != nil {
+		return LibraryMemoryActiveSet{}, err
+	}
+	defer rows.Close()
+	out := LibraryMemoryActiveSet{Complete: true}
+	for read := 0; rows.Next(); read++ {
+		if read == limit {
+			out.Complete = false
+			break
+		}
+		var rawMemory libraryMemoryScanValues
+		var rawVersion libraryMemoryVersionScanValues
+		var item LibraryMemoryActiveItem
+		if err := rows.Scan(append(append(rawMemory.destinations(), rawVersion.destinations()...), &item.LiveGrants)...); err != nil {
+			return LibraryMemoryActiveSet{}, err
+		}
+		if item.Memory, err = s.decodeLibraryMemory(rawMemory); err == nil {
+			item.Version, err = s.decodeLibraryMemoryVersion(rawVersion)
+		}
+		if err != nil {
+			// One unreadable memory must not hide the others, but the caller
+			// must not claim that everything was compared.
+			slog.Error("library memory row unreadable", "memory", rawMemory.memory.ID, "error", err)
+			out.Complete = false
+			continue
+		}
+		out.Items = append(out.Items, item)
+	}
+	return out, rows.Err()
 }
 
 func (s *PgStore) LibraryMemory(ctx context.Context, id string) (LibraryMemory, bool) {
@@ -433,6 +525,23 @@ func (s *PgStore) CreateLibraryMCPClientMemoryProposal(ctx context.Context, clie
 }
 
 func (s *PgStore) CreateLibraryMemoryVersion(ctx context.Context, memoryID string, version LibraryMemoryVersion, createdBy string) (LibraryMemory, LibraryMemoryVersion, error) {
+	return s.createLibraryMemoryVersionCAS(ctx, memoryID, version, createdBy, LibraryMemoryPrecondition{})
+}
+
+func isLibraryMemoryPgConflict(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && (pgErr.Code == "40001" || pgErr.Code == "40P01")
+}
+
+func (s *PgStore) createLibraryMemoryVersionCAS(ctx context.Context, memoryID string, version LibraryMemoryVersion, createdBy string, pre LibraryMemoryPrecondition) (LibraryMemory, LibraryMemoryVersion, error) {
+	memory, created, err := s.createLibraryMemoryVersionCASTx(ctx, memoryID, version, createdBy, pre)
+	if isLibraryMemoryPgConflict(err) {
+		return LibraryMemory{}, LibraryMemoryVersion{}, ErrLibraryMemoryVersionConflict
+	}
+	return memory, created, err
+}
+
+func (s *PgStore) createLibraryMemoryVersionCASTx(ctx context.Context, memoryID string, version LibraryMemoryVersion, createdBy string, pre LibraryMemoryPrecondition) (LibraryMemory, LibraryMemoryVersion, error) {
 	if err := validateLibraryOpaqueRef("memory version creator", createdBy, false); err != nil {
 		return LibraryMemory{}, LibraryMemoryVersion{}, err
 	}
@@ -450,6 +559,9 @@ func (s *PgStore) CreateLibraryMemoryVersion(ctx context.Context, memoryID strin
 	}
 	if err != nil {
 		return LibraryMemory{}, LibraryMemoryVersion{}, err
+	}
+	if !libraryMemoryPreconditionMatches(memory, pre) {
+		return LibraryMemory{}, LibraryMemoryVersion{}, ErrLibraryMemoryVersionConflict
 	}
 	version.ID, version.MemoryID, version.CreatedBy = newLibraryMemoryVersionID(), memoryID, createdBy
 	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(version_number),0)+1 FROM narthex_library_memory_versions WHERE memory_id=$1`, memoryID).Scan(&version.Version); err != nil {
@@ -471,7 +583,13 @@ func (s *PgStore) CreateLibraryMemoryVersion(ctx context.Context, memoryID strin
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, version.ID, version.MemoryID, version.Version, content, version.Digest, sourceRunID, sourceArtifactID, sourceArtifactVersionID, sourceDigest, encryptedCreatedBy, version.CreatedAt); err != nil {
 		return LibraryMemory{}, LibraryMemoryVersion{}, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE narthex_library_memories SET current_version_id=$2,current_version_digest=$3,state=$4,trust=$5,reviewed_by='',reviewed_at=NULL,superseded_by_memory_id='',updated_at=$6 WHERE id=$1`, memoryID, version.ID, version.Digest, LibraryMemoryStateProposed, LibraryMemoryTrustHumanConfirmed, version.CreatedAt); err != nil {
+	if !memory.ExpiresAt.IsZero() && !memory.ExpiresAt.After(version.CreatedAt) {
+		memory.ExpiresAt = time.Time{}
+	}
+	if !memory.ReviewAfter.IsZero() && !memory.ReviewAfter.After(version.CreatedAt) {
+		memory.ReviewAfter = time.Time{}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE narthex_library_memories SET current_version_id=$2,current_version_digest=$3,state=$4,trust=$5,reviewed_by='',reviewed_at=NULL,superseded_by_memory_id='',updated_at=$6,expires_at=$7,review_after=$8 WHERE id=$1`, memoryID, version.ID, version.Digest, LibraryMemoryStateProposed, LibraryMemoryTrustHumanConfirmed, version.CreatedAt, nullableLibraryTime(memory.ExpiresAt), nullableLibraryTime(memory.ReviewAfter)); err != nil {
 		return LibraryMemory{}, LibraryMemoryVersion{}, err
 	}
 	encryptedGrantRevoker, err := s.enc(createdBy)
@@ -492,6 +610,19 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, version.ID, version.MemoryID, vers
 }
 
 func (s *PgStore) ReviewLibraryMemory(ctx context.Context, memoryID string, review LibraryMemoryReview) (LibraryMemory, error) {
+	memory, err := s.reviewLibraryMemory(ctx, memoryID, review)
+	// Another review of one of these memories committed first: that is the same
+	// conflict FileStore's lock reports, not a database failure.
+	if isLibraryMemoryPgConflict(err) {
+		return LibraryMemory{}, ErrLibraryMemoryVersionConflict
+	}
+	return memory, err
+}
+
+func (s *PgStore) reviewLibraryMemory(ctx context.Context, memoryID string, review LibraryMemoryReview) (LibraryMemory, error) {
+	if err := validateLibraryMemoryReviewFreshnessFlags(review); err != nil {
+		return LibraryMemory{}, err
+	}
 	if err := validateLibraryOpaqueRef("memory reviewer", review.ReviewedBy, false); err != nil {
 		return LibraryMemory{}, err
 	}
@@ -502,9 +633,10 @@ func (s *PgStore) ReviewLibraryMemory(ctx context.Context, memoryID string, revi
 	if state == LibraryMemoryStateSuperseded && (review.SupersededByMemoryID == "" || review.SupersededByMemoryID == memoryID) {
 		return LibraryMemory{}, ErrLibraryMemorySupersessionIneligible
 	}
-	if review.ReviewedAt.IsZero() {
-		review.ReviewedAt = time.Now().UTC()
+	if err := validateLibraryMemoryReplacements(memoryID, state, review.Replaces); err != nil {
+		return LibraryMemory{}, err
 	}
+	review.ReviewedAt = normalizeLibraryMemoryReviewTime(review.ReviewedAt)
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
 		return LibraryMemory{}, err
@@ -514,6 +646,9 @@ func (s *PgStore) ReviewLibraryMemory(ctx context.Context, memoryID string, revi
 	if state == LibraryMemoryStateSuperseded {
 		lockIDs = append(lockIDs, review.SupersededByMemoryID)
 	}
+	for _, target := range review.Replaces {
+		lockIDs = append(lockIDs, target.MemoryID)
+	}
 	sort.Strings(lockIDs)
 	locked := make(map[string]LibraryMemory, len(lockIDs))
 	for _, id := range lockIDs {
@@ -521,6 +656,9 @@ func (s *PgStore) ReviewLibraryMemory(ctx context.Context, memoryID string, revi
 		if errors.Is(lockErr, pgx.ErrNoRows) {
 			if id == memoryID {
 				return LibraryMemory{}, ErrLibraryMemoryNotFound
+			}
+			if len(review.Replaces) > 0 {
+				return LibraryMemory{}, ErrLibraryMemoryReplacedChanged
 			}
 			return LibraryMemory{}, ErrLibraryMemorySupersessionIneligible
 		}
@@ -530,7 +668,7 @@ func (s *PgStore) ReviewLibraryMemory(ctx context.Context, memoryID string, revi
 		locked[id] = item
 	}
 	memory := locked[memoryID]
-	if memory.CurrentVersionID != review.MemoryVersionID {
+	if memory.CurrentVersionID != review.MemoryVersionID || libraryMemoryReviewIsStale(memory, review) {
 		return LibraryMemory{}, ErrLibraryMemoryVersionConflict
 	}
 	var currentDigest string
@@ -540,21 +678,35 @@ func (s *PgStore) ReviewLibraryMemory(ctx context.Context, memoryID string, revi
 		}
 		return LibraryMemory{}, ErrLibraryMemoryVersionConflict
 	}
+	if state == LibraryMemoryStateActive {
+		if err := s.activeMemoryTargetTx(ctx, tx, memory.AgentSurfaceID); err != nil {
+			return LibraryMemory{}, err
+		}
+	}
 	if state == LibraryMemoryStateSuperseded {
 		replacement := locked[review.SupersededByMemoryID]
 		if !libraryMemoryIsRecallable(replacement, time.Now().UTC()) {
 			return LibraryMemory{}, ErrLibraryMemorySupersessionIneligible
 		}
+		if err := s.activeMemoryTargetTx(ctx, tx, replacement.AgentSurfaceID); err != nil {
+			if errors.Is(err, ErrMCPClientNotFound) || errors.Is(err, ErrMCPClientRevoked) {
+				return LibraryMemory{}, ErrLibraryMemorySupersessionIneligible
+			}
+			return LibraryMemory{}, err
+		}
+	}
+	for _, target := range review.Replaces {
+		if !libraryMemoryMayBeReplaced(memory, locked[target.MemoryID], target, time.Now().UTC()) {
+			return LibraryMemory{}, ErrLibraryMemoryReplacedChanged
+		}
 	}
 	memory.State, memory.Trust = state, trust
-	if review.ExpiresAt != nil {
-		memory.ExpiresAt = review.ExpiresAt.UTC()
-	}
-	if review.ReviewAfter != nil {
-		memory.ReviewAfter = review.ReviewAfter.UTC()
-	}
+	applyLibraryMemoryReviewFreshness(&memory, review)
 	memory.SupersededByMemoryID, memory.ReviewedBy = review.SupersededByMemoryID, review.ReviewedBy
-	memory.ReviewedAt, memory.UpdatedAt = review.ReviewedAt.UTC(), review.ReviewedAt.UTC()
+	memory.ReviewedAt, memory.UpdatedAt = review.ReviewedAt, review.ReviewedAt
+	if err := validateLibraryMemoryActivationFreshness(memory, review, review.ReviewedAt); err != nil {
+		return LibraryMemory{}, err
+	}
 	if err := validateLibraryMemory(memory); err != nil {
 		return LibraryMemory{}, err
 	}
@@ -564,6 +716,23 @@ func (s *PgStore) ReviewLibraryMemory(ctx context.Context, memoryID string, revi
 	}
 	if _, err := tx.Exec(ctx, `UPDATE narthex_library_memories SET state=$2,trust=$3,expires_at=$4,review_after=$5,reviewed_by=$6,reviewed_at=$7,superseded_by_memory_id=$8,updated_at=$7 WHERE id=$1`, memoryID, memory.State, memory.Trust, nullableLibraryTime(memory.ExpiresAt), nullableLibraryTime(memory.ReviewAfter), encryptedReviewedBy, memory.ReviewedAt, memory.SupersededByMemoryID); err != nil {
 		return LibraryMemory{}, err
+	}
+	inactive := []string{}
+	if memory.State != LibraryMemoryStateActive {
+		inactive = append(inactive, memoryID)
+	}
+	for _, target := range review.Replaces {
+		old := supersedeLibraryMemory(locked[target.MemoryID], memory)
+		if _, err := tx.Exec(ctx, `UPDATE narthex_library_memories SET state=$2,trust=$3,reviewed_by=$4,reviewed_at=$5,superseded_by_memory_id=$6,updated_at=$5 WHERE id=$1`, old.ID, old.State, old.Trust, encryptedReviewedBy, old.ReviewedAt, old.SupersededByMemoryID); err != nil {
+			return LibraryMemory{}, err
+		}
+		inactive = append(inactive, old.ID)
+	}
+	if len(inactive) > 0 {
+		// A memory agents can no longer recall keeps no live shares.
+		if _, err := tx.Exec(ctx, `UPDATE narthex_library_memory_grants SET revoked_by=$2,revoked_at=$3 WHERE memory_id=ANY($1) AND revoked_at IS NULL`, inactive, encryptedReviewedBy, memory.ReviewedAt); err != nil {
+			return LibraryMemory{}, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return LibraryMemory{}, err
@@ -596,6 +765,14 @@ func (s *PgStore) LibraryMemoryGrants(ctx context.Context, memoryID string) ([]L
 }
 
 func (s *PgStore) CreateLibraryMemoryGrant(ctx context.Context, grant LibraryMemoryGrant) (LibraryMemoryGrant, error) {
+	created, err := s.createLibraryMemoryGrantTx(ctx, grant)
+	if isLibraryMemoryPgConflict(err) {
+		return LibraryMemoryGrant{}, ErrLibraryMemoryVersionConflict
+	}
+	return created, err
+}
+
+func (s *PgStore) createLibraryMemoryGrantTx(ctx context.Context, grant LibraryMemoryGrant) (LibraryMemoryGrant, error) {
 	if grant.ID == "" {
 		grant.ID = newLibraryMemoryGrantID()
 	}
@@ -632,8 +809,12 @@ func (s *PgStore) CreateLibraryMemoryGrant(ctx context.Context, grant LibraryMem
 	if memory.AgentSurfaceID == grant.AgentSurfaceID {
 		return LibraryMemoryGrant{}, ErrLibraryMemoryGrantOwner
 	}
-	if err := s.activeMemoryTargetTx(ctx, tx, grant.AgentSurfaceID); err != nil {
-		return LibraryMemoryGrant{}, err
+	clientIDs := []string{memory.AgentSurfaceID, grant.AgentSurfaceID}
+	sort.Strings(clientIDs)
+	for _, clientID := range clientIDs {
+		if err := s.activeMemoryTargetTx(ctx, tx, clientID); err != nil {
+			return LibraryMemoryGrant{}, err
+		}
 	}
 	createdBy, err := s.enc(grant.CreatedBy)
 	if err != nil {
@@ -652,46 +833,60 @@ func (s *PgStore) CreateLibraryMemoryGrant(ctx context.Context, grant LibraryMem
 }
 
 func (s *PgStore) RevokeLibraryMemoryGrant(ctx context.Context, memoryID, grantID, revokedBy string, revokedAt time.Time) (LibraryMemoryGrant, error) {
+	grant, _, err := s.revokeLibraryMemoryGrantTransition(ctx, memoryID, grantID, revokedBy, revokedAt)
+	return grant, err
+}
+
+func (s *PgStore) revokeLibraryMemoryGrantTransition(ctx context.Context, memoryID, grantID, revokedBy string, revokedAt time.Time) (LibraryMemoryGrant, bool, error) {
+	grant, changed, err := s.revokeLibraryMemoryGrantTransitionTx(ctx, memoryID, grantID, revokedBy, revokedAt)
+	if isLibraryMemoryPgConflict(err) {
+		return LibraryMemoryGrant{}, false, ErrLibraryMemoryVersionConflict
+	}
+	return grant, changed, err
+}
+
+func (s *PgStore) revokeLibraryMemoryGrantTransitionTx(ctx context.Context, memoryID, grantID, revokedBy string, revokedAt time.Time) (LibraryMemoryGrant, bool, error) {
 	if err := validateLibraryOpaqueRef("memory grant revoker", revokedBy, false); err != nil {
-		return LibraryMemoryGrant{}, err
+		return LibraryMemoryGrant{}, false, err
 	}
 	if revokedAt.IsZero() {
 		revokedAt = time.Now().UTC()
 	}
+	revokedAt = revokedAt.UTC().Truncate(time.Microsecond)
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
-		return LibraryMemoryGrant{}, err
+		return LibraryMemoryGrant{}, false, err
 	}
 	defer tx.Rollback(ctx)
 	grant, err := s.scanLibraryMemoryGrant(tx.QueryRow(ctx, `SELECT `+libraryMemoryGrantColumns+` FROM narthex_library_memory_grants WHERE memory_id=$1 AND id=$2 FOR UPDATE`, memoryID, grantID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		var exists bool
 		if lookupErr := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM narthex_library_memories WHERE id=$1)`, memoryID).Scan(&exists); lookupErr != nil {
-			return LibraryMemoryGrant{}, lookupErr
+			return LibraryMemoryGrant{}, false, lookupErr
 		}
 		if !exists {
-			return LibraryMemoryGrant{}, ErrLibraryMemoryNotFound
+			return LibraryMemoryGrant{}, false, ErrLibraryMemoryNotFound
 		}
-		return LibraryMemoryGrant{}, ErrLibraryMemoryGrantNotFound
+		return LibraryMemoryGrant{}, false, ErrLibraryMemoryGrantNotFound
 	}
 	if err != nil {
-		return LibraryMemoryGrant{}, err
+		return LibraryMemoryGrant{}, false, err
 	}
 	if !grant.RevokedAt.IsZero() {
-		return grant, nil
+		return grant, false, nil
 	}
 	encryptedRevokedBy, err := s.enc(revokedBy)
 	if err != nil {
-		return LibraryMemoryGrant{}, fmt.Errorf("encrypt library memory grant revoker: %w", err)
+		return LibraryMemoryGrant{}, false, fmt.Errorf("encrypt library memory grant revoker: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE narthex_library_memory_grants SET revoked_by=$3,revoked_at=$4 WHERE memory_id=$1 AND id=$2`, memoryID, grantID, encryptedRevokedBy, revokedAt.UTC()); err != nil {
-		return LibraryMemoryGrant{}, err
+		return LibraryMemoryGrant{}, false, err
 	}
 	grant.RevokedBy, grant.RevokedAt = revokedBy, revokedAt.UTC()
 	if err := tx.Commit(ctx); err != nil {
-		return LibraryMemoryGrant{}, err
+		return LibraryMemoryGrant{}, false, err
 	}
-	return grant, nil
+	return grant, true, nil
 }
 
 func (s *PgStore) scanLibraryMemorySelection(row libraryRowScanner, access string) (LibraryMemorySelection, error) {
@@ -758,6 +953,7 @@ WHERE m.agent_surface_id=$1 AND m.state='active' AND (m.expires_at IS NULL OR m.
 	if err := query(`SELECT `+prefixedLibraryMemoryColumns("m")+`,`+prefixedLibraryMemoryVersionColumns("v")+`,g.id
 FROM narthex_library_memory_grants g
 JOIN narthex_library_memories m ON m.id=g.memory_id
+JOIN narthex_mcp_clients owner_c ON owner_c.id=m.agent_surface_id AND owner_c.status='active'
 JOIN narthex_library_memory_versions v ON v.memory_id=g.memory_id AND v.id=g.memory_version_id AND v.digest=g.memory_version_digest
 WHERE g.agent_surface_id=$1 AND g.revoked_at IS NULL AND m.state='active' AND (m.expires_at IS NULL OR m.expires_at>$2)`, LibraryMemoryAccessGranted, stored.ID, now); err != nil {
 		return nil, err
@@ -802,6 +998,7 @@ func (s *PgStore) LibraryMemoryReadSelection(ctx context.Context, client MCPClie
 CASE WHEN m.agent_surface_id=$3 AND m.current_version_id=v.id AND m.current_version_digest=v.digest THEN '' ELSE COALESCE(g.id,'') END
 FROM narthex_library_memories m
 JOIN narthex_library_memory_versions v ON v.memory_id=m.id AND v.id=$2
+JOIN narthex_mcp_clients owner_c ON owner_c.id=m.agent_surface_id AND owner_c.status='active'
 LEFT JOIN narthex_library_memory_grants g ON g.memory_id=m.id AND g.memory_version_id=v.id AND g.memory_version_digest=v.digest AND g.agent_surface_id=$3 AND g.revoked_at IS NULL
 WHERE m.id=$1 AND m.state='active' AND (m.expires_at IS NULL OR m.expires_at>$4)
   AND ((m.agent_surface_id=$3 AND m.current_version_id=v.id AND m.current_version_digest=v.digest) OR g.id IS NOT NULL)`, memoryID, versionID, stored.ID, now)
@@ -822,27 +1019,45 @@ WHERE m.id=$1 AND m.state='active' AND (m.expires_at IS NULL OR m.expires_at>$4)
 }
 
 func (s *PgStore) ForgetLibraryMemory(ctx context.Context, memoryID string) error {
+	_, err := s.forgetLibraryMemoryCAS(ctx, memoryID, LibraryMemoryPrecondition{})
+	return err
+}
+
+func (s *PgStore) forgetLibraryMemoryCAS(ctx context.Context, memoryID string, pre LibraryMemoryPrecondition) (LibraryMemory, error) {
+	deleted, err := s.forgetLibraryMemoryCASTx(ctx, memoryID, pre)
+	if isLibraryMemoryPgConflict(err) {
+		return LibraryMemory{}, ErrLibraryMemoryVersionConflict
+	}
+	return deleted, err
+}
+
+func (s *PgStore) forgetLibraryMemoryCASTx(ctx context.Context, memoryID string, pre LibraryMemoryPrecondition) (LibraryMemory, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
-		return err
+		return LibraryMemory{}, err
 	}
 	defer tx.Rollback(ctx)
-	var foundID string
-	err = tx.QueryRow(ctx, `SELECT id FROM narthex_library_memories WHERE id=$1 FOR UPDATE`, memoryID).Scan(&foundID)
+	deleted, err := s.scanLibraryMemory(tx.QueryRow(ctx, `SELECT `+libraryMemoryColumns+` FROM narthex_library_memories WHERE id=$1 FOR UPDATE`, memoryID))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrLibraryMemoryNotFound
+		return LibraryMemory{}, ErrLibraryMemoryNotFound
 	}
 	if err != nil {
-		return err
+		return LibraryMemory{}, err
+	}
+	if !libraryMemoryPreconditionMatches(deleted, pre) {
+		return LibraryMemory{}, ErrLibraryMemoryVersionConflict
 	}
 	// Clear incoming logical references before the target and all of its
 	// authored versions/grants are cascaded away. Referrers become explicitly
 	// non-recallable instead of being resurrected or left with a dangling ID.
 	if _, err := tx.Exec(ctx, `UPDATE narthex_library_memories SET state='expired',superseded_by_memory_id='',updated_at=now() WHERE superseded_by_memory_id=$1`, memoryID); err != nil {
-		return err
+		return LibraryMemory{}, err
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM narthex_library_memories WHERE id=$1`, memoryID); err != nil {
-		return err
+		return LibraryMemory{}, err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return LibraryMemory{}, err
+	}
+	return deleted, nil
 }

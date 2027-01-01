@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // TestBlockKitParkedMessageCarriesRoutableButtonValues asserts the Approve/
@@ -76,5 +77,68 @@ func TestWebhookEventCarriesBlocksOnlyForCallParked(t *testing.T) {
 	decided := g.buildCallDecidedEvent(p, "legacy")
 	if decided.Blocks != nil {
 		t.Fatalf("call.decided event unexpectedly carries Blocks: %+v", decided.Blocks)
+	}
+}
+
+// The Slack button MAC is verified by Platform
+// (Platform's Slack interaction verifier); this vector is
+// pinned on both sides so the two implementations cannot drift.
+func TestSlackApprovalSignatureVector(t *testing.T) {
+	if got := slackApprovalSignature("vector-token", "ws_vector", "prk_vector"); got != "H68NXxJ0IsiKLSqpTz5BYYnk8AeBV5FdLD3U2_SXKCU" {
+		t.Fatalf("signature = %q", got)
+	}
+	if slackApprovalSignature("", "ws", "prk") != "" {
+		t.Fatal("a self-hosted Engine without a Platform credential must not sign")
+	}
+}
+
+func TestTruncateForSlackPreservesUTF8AndSanitizesMrkdwn(t *testing.T) {
+	// Multi-byte runes must never be split mid-sequence.
+	input := strings.Repeat("語", 205)
+	got := truncateForSlack(input, 200)
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncateForSlack produced invalid UTF-8: %q", got)
+	}
+	if !strings.HasSuffix(got, "…") || utf8.RuneCountInString(got) != 201 {
+		t.Fatalf("truncateForSlack rune count = %d, want 201 with ellipsis", utf8.RuneCountInString(got))
+	}
+
+	g := newConnectorTestGateway(t, nil)
+	g.SetWorkspaceID("ws_safe")
+	p := PendingCall{
+		ID:        "safe1",
+		Tool:      "send_note",
+		Connector: "eng<!channel>",
+		Account:   "linear",
+		Kind:      "write",
+		Args:      map[string]any{"body": "hello ```\n<!here>\n``` world"},
+	}
+	blocks := blockKitParkedMessage(g, p, "<https://evil.example|Fake> & Co")
+	raw, err := json.Marshal(blocks)
+	if err != nil {
+		t.Fatalf("marshal blocks: %v", err)
+	}
+	var decoded []struct {
+		Text struct {
+			Text string `json:"text"`
+		} `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal blocks: %v", err)
+	}
+	contextText := decoded[1].Text.Text
+	summaryText := decoded[2].Text.Text
+	argsText := decoded[3].Text.Text
+	if strings.Contains(contextText, "<https://evil.example|Fake>") || strings.Contains(contextText, "<!channel>") {
+		t.Fatalf("unescaped mrkdwn leaked into Slack context block: %q", contextText)
+	}
+	if !strings.Contains(contextText, "&lt;https://evil.example|Fake&gt; &amp; Co") || !strings.Contains(contextText, "/eng&lt;!channel&gt;") {
+		t.Fatalf("expected escaped link/channel syntax in Slack context block: %q", contextText)
+	}
+	if strings.Contains(summaryText, "<https://evil.example|Fake>") || !strings.Contains(summaryText, "&lt;https://evil.example|Fake&gt; &amp; Co") {
+		t.Fatalf("expected escaped account in Slack summary block: %q", summaryText)
+	}
+	if strings.Contains(argsText, "hello ```") || !strings.Contains(argsText, "`\u200b``") {
+		t.Fatalf("triple-backtick fence was not broken inside args preview: %q", argsText)
 	}
 }

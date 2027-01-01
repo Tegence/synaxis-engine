@@ -54,10 +54,22 @@ func TestFileStoreOAuthGrantsAndConsentReplaysSurviveRestart(t *testing.T) {
 	if err != nil || !reserved {
 		t.Fatalf("ReserveHostedConsentReplay = %v, %v", reserved, err)
 	}
+	if used, err := first.IsHostedConsentReplayUsed(ctx, "request:opaque-hash-0001", now); err != nil || !used {
+		t.Fatalf("IsHostedConsentReplayUsed(reserved) = %v, %v; want true", used, err)
+	}
+	if used, err := first.IsHostedConsentReplayUsed(ctx, "request:unused-hash-0001", now); err != nil || used {
+		t.Fatalf("IsHostedConsentReplayUsed(unused) = %v, %v; want false", used, err)
+	}
+	if used, err := first.IsHostedConsentReplayUsed(ctx, "request:opaque-hash-0001", now.Add(time.Minute)); err != nil || used {
+		t.Fatalf("IsHostedConsentReplayUsed(expired) = %v, %v; want false", used, err)
+	}
 
 	restarted, err := LoadFileStore(path)
 	if err != nil {
 		t.Fatalf("LoadFileStore after restart: %v", err)
+	}
+	if used, err := restarted.IsHostedConsentReplayUsed(ctx, "request:opaque-hash-0001", now); err != nil || !used {
+		t.Fatalf("IsHostedConsentReplayUsed(restarted) = %v, %v; want true", used, err)
 	}
 	gotCode, found, err := restarted.ConsumeAuthorizationCode(ctx, code.TokenHash, now)
 	if err != nil || !found || gotCode.ClientID != code.ClientID || gotCode.ResourceEpoch != code.ResourceEpoch {

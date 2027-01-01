@@ -290,6 +290,82 @@ func (s *BrowserSignInService) reconcileBrowserRuns(ctx context.Context, hostedO
 	return pending, nil
 }
 
+func (s *BrowserSignInService) cancelBrowserRunApprovals(ctx context.Context, r BrowserRun, note string) {
+	approvals, ok := s.store.(ApprovalLifecycle)
+	if !ok {
+		return
+	}
+	for _, a := range r.Actions {
+		if a.ApprovalID != "" {
+			_, _ = approvals.CancelPending(ctx, a.ApprovalID, "engine", note)
+		}
+	}
+}
+
+// revokeBrowserRuns immediately cancels pending browser write approvals and
+// checkpoints matching active browser runs as closing so revoked grants,
+// disconnected/removed/reconnected accounts, or revoked/reset workload clients
+// never leave live approvals or open sessions waiting on the background reaper.
+func (s *BrowserSignInService) revokeBrowserRuns(ctx context.Context, owner, accountID, clientID, excludeGrantID, note string) {
+	if s == nil {
+		return
+	}
+	store, ok := s.store.(BrowserRunStore)
+	if !ok {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	rows, err := store.BrowserRuns(cleanupCtx)
+	if err != nil {
+		return
+	}
+	var matched []BrowserRun
+	for _, r := range rows {
+		if r.State == "closed" {
+			continue
+		}
+		if owner != "" && r.Owner != owner {
+			continue
+		}
+		if accountID != "" && r.AccountID != accountID {
+			continue
+		}
+		if clientID != "" && r.ClientID != clientID {
+			continue
+		}
+		if excludeGrantID != "" && r.GrantID == excludeGrantID {
+			continue
+		}
+		s.cancelBrowserRunApprovals(cleanupCtx, r, note)
+		if r.State != "closing" {
+			closing := r
+			closing.State = "closing"
+			updated, writeErr := store.WriteBrowserRun(cleanupCtx, closing, r.Revision)
+			if writeErr != nil {
+				latest, found, lookupErr := s.browserRun(cleanupCtx, r.ID)
+				if lookupErr == nil && found && latest.State != "closed" {
+					s.cancelBrowserRunApprovals(cleanupCtx, latest, note)
+					r = latest
+					if latest.State != "closing" {
+						retry := latest
+						retry.State = "closing"
+						if retried, retryErr := store.WriteBrowserRun(cleanupCtx, retry, latest.Revision); retryErr == nil {
+							r = retried
+						}
+					}
+				}
+			} else {
+				r = updated
+			}
+		}
+		matched = append(matched, r)
+	}
+	for _, r := range matched {
+		s.reconcileBrowserRun(cleanupCtx, store, r, s.providerFor(r.Profile.Provider, r.Profile.ConfigurationID))
+	}
+}
+
 // The returned flag keeps active, uncertain, or failed cleanup work eligible
 // for another wake. Only a durable closed record has completed its work.
 func (s *BrowserSignInService) reconcileBrowserRun(ctx context.Context, store BrowserRunStore, r BrowserRun, provider browserSignInProvider) bool {
@@ -310,6 +386,9 @@ func (s *BrowserSignInService) reconcileBrowserRun(ctx context.Context, store Br
 			return true
 		}
 	}
+	// Cancel waiting approvals as soon as the session is durably closing so a
+	// provider Stop outage cannot leave live write approvals sitting in Inbox.
+	s.cancelBrowserRunApprovals(ctx, r, "browser session ended")
 	// Legacy Browserbase allocations without an ID have a hard TTL. Kernel
 	// allocations return their unique name even after an uncertain response.
 	if r.SessionID == "" && time.Now().Before(r.ExpiresAt.Add(time.Minute)) {
@@ -323,13 +402,6 @@ func (s *BrowserSignInService) reconcileBrowserRun(ctx context.Context, store Br
 		// No transport was checkpointed, so creation may still complete
 		// after an initial 404. Retry by its durable name until the window ends.
 		return true
-	}
-	if approvals, ok := s.store.(ApprovalLifecycle); ok {
-		for _, a := range r.Actions {
-			if a.ApprovalID != "" {
-				_, _ = approvals.CancelPending(ctx, a.ApprovalID, "engine", "browser session ended")
-			}
-		}
 	}
 	r.State = "closed"
 	r.ConnectURL = ""

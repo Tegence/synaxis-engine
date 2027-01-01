@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"sync"
@@ -9,35 +10,52 @@ import (
 	"unicode/utf8"
 )
 
+// ErrCallAlreadyTriaged indicates an attempt to overwrite an existing durable
+// triage decision on a flagged tool call.
+var ErrCallAlreadyTriaged = errors.New("flagged call was already triaged")
+
 // CallRecord is one tool invocation through the gateway — the unit of "see what
 // Claude actually did end to end". Args/Result are the (optional, size-capped)
 // recorded payloads: list reads return them EMPTY; only CallDetail carries them.
 type CallRecord struct {
-	CallerSubject        string    `json:"-"`
-	AccountIncarnationID string    `json:"-"`
-	AccountOwnerSubject  string    `json:"-"`
-	ID                   int64     `json:"id"`
-	TS                   time.Time `json:"ts"`
-	Account              string    `json:"account"`
-	Tool                 string    `json:"tool"`
-	OK                   bool      `json:"ok"`
-	Ms                   int64     `json:"ms"`
-	Error                string    `json:"error,omitempty"`
-	Connector            string    `json:"connector,omitempty"` // "" = default /mcp endpoint
+	CallerSubject        string `json:"-"`
+	AccountIncarnationID string `json:"-"`
+	AccountOwnerSubject  string `json:"-"`
+	// Compact metadata precedes Args/Result (up to 32 KiB each) so bounded-prefix
+	// JSON audit readers always observe account, tool, ok, triage, and private.
+	ID        int64     `json:"id"`
+	TS        time.Time `json:"ts"`
+	Account   string    `json:"account"`
+	Tool      string    `json:"tool"`
+	OK        bool      `json:"ok"`
+	Ms        int64     `json:"ms"`
+	Connector string    `json:"connector,omitempty"` // "" = default /mcp endpoint
 	// EndpointKind and EndpointGeneration bind a connector-attributed audit
 	// row to the exact endpoint incarnation that accepted the call. Replay
 	// rejects legacy/mismatched identity rather than following a reused slug.
 	EndpointKind       string `json:"endpointKind,omitempty"`
 	EndpointGeneration string `json:"endpointGeneration,omitempty"`
 	Decision           string `json:"decision,omitempty"` // ""|approved|denied|expired|replay
-	Args               string `json:"args,omitempty"`     // detail-only (never in list reads)
-	Result             string `json:"result,omitempty"`   // detail-only (never in list reads)
 
 	// Guard is the comma-joined response-guardrail markers applied to this
 	// call's result ("truncated", "redacted:N", "flagged:injection"). Tiny,
 	// so unlike Args/Result it IS included in list reads — the Activity UI
 	// chips on it. Empty = no guardrail fired (or raw /mcp endpoint).
 	Guard string `json:"guard,omitempty"`
+
+	// Triage records the operator's durable disposition for a flagged result:
+	// "blocked", "approval_required", or "false_positive". Empty means the
+	// finding still needs attention.
+	Triage string `json:"triage,omitempty"`
+
+	// Private says, in the detail, triage and replay responses, whether the
+	// call belongs to a personal connection, so Platform can name a shared one
+	// in its access log without learning AccountOwnerSubject. Both answers are
+	// sent. It is absent where it was not worked out (lists, or a deleted
+	// connection's old row), and Platform reads absent as private.
+	Private *bool `json:"private,omitempty"`
+
+	Error string `json:"error,omitempty"`
 
 	// RedactedPatterns maps each matched connector redaction pattern string to
 	// the number of replacements performed on this call's result. Empty when no
@@ -48,10 +66,8 @@ type CallRecord struct {
 	// CallDetail reads so incident triage can highlight them inline.
 	FlaggedSpans []string `json:"flaggedSpans,omitempty"`
 
-	// Triage records the operator's durable disposition for a flagged result:
-	// "blocked", "approval_required", or "false_positive". Empty means the
-	// finding still needs attention.
-	Triage string `json:"triage,omitempty"`
+	Args   string `json:"args,omitempty"`   // detail-only (never in list reads)
+	Result string `json:"result,omitempty"` // detail-only (never in list reads)
 }
 
 // AuditSink records and reads back tool-call activity. PgStore persists it;
@@ -69,10 +85,25 @@ type AuditSink interface {
 	CallDetail(ctx context.Context, id int64) (CallRecord, bool, error)
 }
 
+// AuditRecorder is the optional synchronous-write facet used by explicit
+// console Replay so the returned CallRecord carries its durable ID and
+// timestamp immediately. Both built-in stores implement it; stores without it
+// fall back to AuditSink.LogCall.
+type AuditRecorder interface {
+	RecordCall(ctx context.Context, rec CallRecord) (CallRecord, error)
+}
+
 // AuditTriage is the optional mutation facet for durable flagged-result
 // decisions. Both built-in stores implement it.
 type AuditTriage interface {
 	SetCallTriage(ctx context.Context, id int64, triage string) error
+}
+
+// AuditTriageCAS atomically records a flagged-result triage disposition only
+// when the row has not already been triaged. Both FileStore and PgStore
+// implement it.
+type AuditTriageCAS interface {
+	SetCallTriageIfUntriaged(ctx context.Context, id int64, triage string) error
 }
 
 // AuditPurger is the retention facet — implemented by stores that can delete
@@ -130,14 +161,12 @@ func cloneRedactedPatterns(m map[string]int) map[string]int {
 	return maps.Clone(m)
 }
 
-func (r *ring) LogCall(rec CallRecord) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+func (r *ring) appendLocked(rec CallRecord) CallRecord {
 	if r.cap == 0 {
 		r.cap = 500
 	}
 	if rec.TS.IsZero() {
-		rec.TS = time.Now()
+		rec.TS = time.Now().UTC()
 	}
 	r.nextID++
 	rec.ID = r.nextID
@@ -145,13 +174,31 @@ func (r *ring) LogCall(rec CallRecord) {
 	rec.Args = clampPayload(rec.Args, maxPayloadBytes)
 	rec.Result = clampPayload(rec.Result, maxPayloadBytes)
 	rec.RedactedPatterns = cloneRedactedPatterns(rec.RedactedPatterns)
+	rec.FlaggedSpans = nil
 	r.buf = append(r.buf, rec)
 	if len(r.buf) > r.cap {
 		r.buf = r.buf[len(r.buf)-r.cap:]
 	}
+	rec.RedactedPatterns = cloneRedactedPatterns(rec.RedactedPatterns)
+	return rec
+}
+
+func (r *ring) LogCall(rec CallRecord) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_ = r.appendLocked(rec)
+}
+
+func (r *ring) RecordCall(_ context.Context, rec CallRecord) (CallRecord, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.appendLocked(rec), nil
 }
 
 func (r *ring) RecentCalls(_ context.Context, limit int) ([]CallRecord, error) {
+	if limit <= 0 {
+		return []CallRecord{}, nil
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := make([]CallRecord, 0, limit)
@@ -177,6 +224,9 @@ func keysetBefore(ts time.Time, id int64, beforeTS time.Time, beforeID int64) bo
 }
 
 func (r *ring) RecentCallsBefore(_ context.Context, beforeTS time.Time, beforeID int64, limit int) ([]CallRecord, error) {
+	if limit <= 0 {
+		return []CallRecord{}, nil
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := make([]CallRecord, 0, limit)
@@ -210,6 +260,21 @@ func (r *ring) SetCallTriage(_ context.Context, id int64, triage string) error {
 	defer r.mu.Unlock()
 	for i := len(r.buf) - 1; i >= 0; i-- {
 		if r.buf[i].ID == id {
+			r.buf[i].Triage = triage
+			return nil
+		}
+	}
+	return fmt.Errorf("call %d not found", id)
+}
+
+func (r *ring) SetCallTriageIfUntriaged(_ context.Context, id int64, triage string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := len(r.buf) - 1; i >= 0; i-- {
+		if r.buf[i].ID == id {
+			if r.buf[i].Triage != "" {
+				return ErrCallAlreadyTriaged
+			}
 			r.buf[i].Triage = triage
 			return nil
 		}

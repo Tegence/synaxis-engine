@@ -41,6 +41,7 @@ type fileOAuthHostedConsentReplay struct {
 var _ oauthas.OAuthGrantStore = (*FileStore)(nil)
 var _ oauthas.OAuthGrantEpochStore = (*FileStore)(nil)
 var _ oauthas.OAuthGrantRenewalStore = (*FileStore)(nil)
+var _ oauthas.OAuthGrantReplayInspectStore = (*FileStore)(nil)
 
 func fileAuthorizationCodeFromDurable(grant oauthas.DurableAuthorizationCode) fileOAuthAuthorizationCode {
 	return fileOAuthAuthorizationCode{
@@ -297,6 +298,22 @@ func (s *FileStore) RevokeAllOAuthGrants(ctx context.Context) error {
 		return fmt.Errorf("persist OAuth revocation: %w", err)
 	}
 	return nil
+}
+
+func (s *FileStore) IsHostedConsentReplayUsed(ctx context.Context, requestKey string, now time.Time) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if requestKey == "" || now.IsZero() {
+		return false, errors.New("invalid hosted consent replay lookup")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	replay, ok := s.oauthHostedConsentReplays[requestKey]
+	return ok && now.Before(replay.ExpiresAt), nil
 }
 
 func (s *FileStore) ReserveHostedConsentReplay(ctx context.Context, reservationID, approvalKey, requestKey string, expiresAt, now time.Time) (bool, error) {

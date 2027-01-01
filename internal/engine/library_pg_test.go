@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"image/color"
 	"os"
 	"strings"
 	"testing"
@@ -760,5 +761,442 @@ func TestPgLibraryConsolePages(t *testing.T) {
 	runPage, err = store.LibraryConsoleRunPage(ctx, runPage.NextCursor, 1)
 	if err != nil || len(runPage.Runs) != 1 || runPage.Runs[0].ID != runIDs[0] || runPage.NextCursor.ID != "" {
 		t.Fatalf("final Postgres Console run page=%+v err=%v", runPage, err)
+	}
+}
+
+func TestPgStoreArtifactGrantRevocationOnClientRevokeAndCAS(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set TEST_DATABASE_URL to run the Postgres artifact lifecycle hardening integration test")
+	}
+	ctx := context.Background()
+	store, err := NewPgStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("NewPgStore: %v", err)
+	}
+	defer store.Close()
+
+	suffix := newPgFixtureSuffix()
+	interactive, err := store.CreateMCPClient(ctx, MCPClient{
+		Name: "PG Desk " + suffix, Slug: "pg-desk-" + suffix, Subject: "usr_pg_desk_" + suffix,
+		Kind: MCPClientKindInteractive,
+	})
+	if err != nil {
+		t.Fatalf("create interactive: %v", err)
+	}
+	workload, err := store.CreateMCPClient(ctx, MCPClient{
+		Name: "PG Work " + suffix, Slug: "pg-work-" + suffix, Subject: "agt_pg_work_" + suffix,
+		Kind: MCPClientKindWorkload, InteractiveClientID: interactive.ID, SourceRevision: interactive.Revision,
+	})
+	if err != nil {
+		t.Fatalf("create workload: %v", err)
+	}
+	unrelated, err := store.CreateMCPClient(ctx, MCPClient{
+		Name: "PG Other " + suffix, Slug: "pg-other-" + suffix, Subject: "usr_pg_other_" + suffix,
+		Kind: MCPClientKindInteractive,
+	})
+	if err != nil {
+		t.Fatalf("create unrelated: %v", err)
+	}
+	artifact, v1, err := store.CreateLibraryArtifactWithInitialVersion(ctx, LibraryArtifact{
+		Title: "PG CAS Doc " + suffix, Origin: LibraryArtifactOriginHuman, CreatedBy: "usr_pg_" + suffix,
+	}, LibraryArtifactVersion{
+		Format: LibraryArtifactFormatMarkdown, Body: "v1 body", CreatedBy: "usr_pg_" + suffix,
+	})
+	if err != nil {
+		t.Fatalf("create artifact: %v", err)
+	}
+	var imgArtifactID string
+	runIDs := []string{artifact.RunID}
+	defer func() {
+		cleanup := context.Background()
+		_, _ = store.pool.Exec(cleanup, `DELETE FROM narthex_library_artifact_grants WHERE artifact_id=$1`, artifact.ID)
+		_, _ = store.pool.Exec(cleanup, `DELETE FROM narthex_library_artifact_versions WHERE artifact_id=$1`, artifact.ID)
+		_, _ = store.pool.Exec(cleanup, `DELETE FROM narthex_library_artifacts WHERE id=$1`, artifact.ID)
+		if imgArtifactID != "" {
+			_, _ = store.pool.Exec(cleanup, `DELETE FROM narthex_library_artifact_media_blobs WHERE artifact_version_id IN (SELECT id FROM narthex_library_artifact_versions WHERE artifact_id=$1)`, imgArtifactID)
+			_, _ = store.pool.Exec(cleanup, `DELETE FROM narthex_library_artifact_versions WHERE artifact_id=$1`, imgArtifactID)
+			_, _ = store.pool.Exec(cleanup, `DELETE FROM narthex_library_artifacts WHERE id=$1`, imgArtifactID)
+		}
+		_, _ = store.pool.Exec(cleanup, `DELETE FROM narthex_library_runs WHERE id = ANY($1)`, runIDs)
+		_, _ = store.pool.Exec(cleanup, `DELETE FROM narthex_mcp_clients WHERE id = ANY($1)`, []string{workload.ID, interactive.ID, unrelated.ID})
+	}()
+
+	for _, target := range []MCPClient{interactive, workload, unrelated} {
+		if _, err := store.CreateLibraryArtifactGrant(ctx, LibraryArtifactGrant{
+			ArtifactID: artifact.ID, ArtifactVersionID: v1.ID, ArtifactVersionDigest: v1.Digest,
+			AgentSurfaceID: target.ID, CreatedBy: "usr_pg_" + suffix,
+		}); err != nil {
+			t.Fatalf("grant %s: %v", target.ID, err)
+		}
+	}
+	if _, err := store.RevokeMCPClient(ctx, interactive.ID, "usr_pg_admin", MCPClientPrecondition{ID: interactive.ID, Revision: interactive.Revision}); err != nil {
+		t.Fatalf("RevokeMCPClient: %v", err)
+	}
+	grants, err := store.LibraryArtifactGrants(ctx, artifact.ID)
+	if err != nil || len(grants) != 3 {
+		t.Fatalf("grants=%+v err=%v", grants, err)
+	}
+	for _, g := range grants {
+		if g.AgentSurfaceID == unrelated.ID {
+			if !g.RevokedAt.IsZero() {
+				t.Fatalf("unrelated grant revoked: %+v", g)
+			}
+			continue
+		}
+		if g.RevokedAt.IsZero() || g.RevokedBy != "usr_pg_admin" {
+			t.Fatalf("expected grant for %s revoked by usr_pg_admin, got %+v", g.AgentSurfaceID, g)
+		}
+	}
+
+	// Text version CAS + review CAS.
+	v2, err := store.createLibraryArtifactVersionCAS(ctx, LibraryArtifactVersion{
+		ArtifactID: artifact.ID, Format: LibraryArtifactFormatMarkdown, Body: "v2 body", CreatedBy: "usr_pg_" + suffix,
+	}, v1.ID)
+	if err != nil {
+		t.Fatalf("create v2 CAS: %v", err)
+	}
+	if _, err := store.createLibraryArtifactVersionCAS(ctx, LibraryArtifactVersion{
+		ArtifactID: artifact.ID, Format: LibraryArtifactFormatMarkdown, Body: "v3 stale", CreatedBy: "usr_pg_" + suffix,
+	}, v1.ID); !errors.Is(err, ErrLibraryArtifactVersionConflict) {
+		t.Fatalf("stale version err=%v, want %v", err, ErrLibraryArtifactVersionConflict)
+	}
+	if _, err := store.reviewLibraryArtifactVersionCAS(ctx, artifact.ID, v1.ID, LibraryRedactionApproved, "usr_pg_admin", "", time.Now().UTC(), v1.ID, LibraryRedactionPending); !errors.Is(err, ErrLibraryArtifactVersionConflict) {
+		t.Fatalf("stale review head err=%v, want %v", err, ErrLibraryArtifactVersionConflict)
+	}
+	if _, err := store.reviewLibraryArtifactVersionCAS(ctx, artifact.ID, v2.ID, LibraryRedactionApproved, "usr_pg_admin", "", time.Now().UTC(), v2.ID, LibraryRedactionPending); err != nil {
+		t.Fatalf("ok review CAS: %v", err)
+	}
+	if _, err := store.reviewLibraryArtifactVersionCAS(ctx, artifact.ID, v2.ID, LibraryRedactionRejected, "usr_pg_admin", "", time.Now().UTC(), v2.ID, LibraryRedactionPending); !errors.Is(err, ErrLibraryArtifactVersionConflict) {
+		t.Fatalf("stale review status err=%v, want %v", err, ErrLibraryArtifactVersionConflict)
+	}
+
+	// Image version CAS.
+	canonical, err := normalizeLibraryArtifactImage("image/png", testArtifactPNGPayload(t, colorRGBA(12, 34, 56, 255)))
+	if err != nil {
+		t.Fatalf("normalize image: %v", err)
+	}
+	_, imgArt, imgV1, err := store.CreateLibraryHumanImageArtifactWithInitialVersion(ctx, LibraryArtifact{
+		Title: "PG CAS Img " + suffix, Origin: LibraryArtifactOriginHuman, CreatedBy: "usr_pg_" + suffix,
+	}, canonical, "first")
+	if err != nil {
+		t.Fatalf("create image artifact: %v", err)
+	}
+	imgArtifactID = imgArt.ID
+	runIDs = append(runIDs, imgArt.RunID)
+	if _, err := store.CreateLibraryHumanImageArtifactVersion(ctx, LibraryHumanImageArtifactVersionCreateRequest{
+		ArtifactID: imgArt.ID, Image: canonical, AltText: "second", CreatedBy: "usr_pg_" + suffix,
+		ExpectedLatestVersionID: imgV1.ID,
+	}); err != nil {
+		t.Fatalf("image v2 CAS: %v", err)
+	}
+	if _, err := store.CreateLibraryHumanImageArtifactVersion(ctx, LibraryHumanImageArtifactVersionCreateRequest{
+		ArtifactID: imgArt.ID, Image: canonical, AltText: "stale", CreatedBy: "usr_pg_" + suffix,
+		ExpectedLatestVersionID: imgV1.ID,
+	}); !errors.Is(err, ErrLibraryArtifactVersionConflict) {
+		t.Fatalf("image stale CAS err=%v, want %v", err, ErrLibraryArtifactVersionConflict)
+	}
+}
+
+func colorRGBA(r, g, b, a uint8) color.RGBA {
+	return color.RGBA{R: r, G: g, B: b, A: a}
+}
+
+func TestPgLibrarySkillLifecycleHardening(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set TEST_DATABASE_URL to run the Postgres skill lifecycle hardening integration test")
+	}
+	ctx := context.Background()
+	store, err := NewPgStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("NewPgStore: %v", err)
+	}
+	defer store.Close()
+	suffix := newPgFixtureSuffix()
+	if err := ReconcileBuiltInLibrary(ctx, store); err != nil {
+		t.Fatalf("ReconcileBuiltInLibrary: %v", err)
+	}
+	interactive, err := store.CreateMCPClient(ctx, MCPClient{
+		Name: "PG Desk Skill " + suffix, Slug: "pg-desk-skill-" + suffix, Subject: "usr_pg_desk_sk_" + suffix,
+		Kind: MCPClientKindInteractive,
+	})
+	if err != nil {
+		t.Fatalf("create interactive: %v", err)
+	}
+	interactive, err = store.BindMCPClientOAuthClient(ctx, interactive.ID, "oauth-pg-skill-"+suffix, MCPClientPrecondition{
+		ID: interactive.ID, Revision: interactive.Revision,
+	}, PlatformActor{UserID: interactive.Subject, Role: "operator"})
+	if err != nil {
+		t.Fatalf("bind interactive oauth: %v", err)
+	}
+	workload, err := store.CreateMCPClient(ctx, MCPClient{
+		Name: "PG Work Skill " + suffix, Slug: "pg-work-skill-" + suffix, Subject: "agt_pg_work_sk_" + suffix,
+		Kind: MCPClientKindWorkload, InteractiveClientID: interactive.ID, SourceRevision: interactive.Revision,
+	})
+	if err != nil {
+		t.Fatalf("create workload: %v", err)
+	}
+	unrelated, err := store.CreateMCPClient(ctx, MCPClient{
+		Name: "PG Other Skill " + suffix, Slug: "pg-other-skill-" + suffix, Subject: "usr_pg_other_sk_" + suffix,
+		Kind: MCPClientKindInteractive,
+	})
+	if err != nil {
+		t.Fatalf("create unrelated: %v", err)
+	}
+	skill, v1, err := store.CreateLibrarySkillWithInitialVersion(ctx, LibrarySkill{
+		Slug: "pg-cas-skill-" + suffix, Name: "PG CAS Skill " + suffix, Description: "Initial pg description", CreatedBy: "usr_pg_" + suffix,
+	}, LibrarySkillVersion{
+		Content: "# PG CAS Skill\n\nInitial body.", CreatedBy: "usr_pg_" + suffix,
+	})
+	if err != nil {
+		t.Fatalf("create skill: %v", err)
+	}
+	defer func() {
+		cleanup := context.Background()
+		_, _ = store.pool.Exec(cleanup, `DELETE FROM narthex_library_skill_bindings WHERE skill_id=$1`, skill.ID)
+		_, _ = store.pool.Exec(cleanup, `DELETE FROM narthex_library_skill_bindings WHERE scope_id = ANY($1)`, []string{workload.ID, interactive.ID, unrelated.ID})
+		_, _ = store.pool.Exec(cleanup, `DELETE FROM narthex_library_skill_binding_generations WHERE skill_id=$1`, skill.ID)
+		_, _ = store.pool.Exec(cleanup, `DELETE FROM narthex_library_mcp_client_skill_authoring_audit_events WHERE client_id = ANY($1)`, []string{workload.ID, interactive.ID, unrelated.ID})
+		_, _ = store.pool.Exec(cleanup, `DELETE FROM narthex_library_mcp_client_skill_authoring_leases WHERE client_id = ANY($1)`, []string{workload.ID, interactive.ID, unrelated.ID})
+		_, _ = store.pool.Exec(cleanup, `DELETE FROM narthex_library_skill_versions WHERE skill_id=$1`, skill.ID)
+		_, _ = store.pool.Exec(cleanup, `DELETE FROM narthex_library_skills WHERE id=$1`, skill.ID)
+		// The built-in guide stays installed otherwise, and later tests that delete their clients orphan its bindings.
+		if err := cleanupPgBuiltInLibraryTestRows(cleanup, store); err != nil {
+			t.Errorf("remove the built-in guide: %v", err)
+		}
+		_, _ = store.pool.Exec(cleanup, `DELETE FROM narthex_mcp_clients WHERE id = ANY($1)`, []string{workload.ID, interactive.ID, unrelated.ID})
+	}()
+
+	for _, target := range []MCPClient{interactive, workload, unrelated} {
+		if _, err := store.UpsertLibrarySkillBinding(ctx, LibrarySkillBinding{
+			SkillID: skill.ID, ScopeKind: LibraryScopeAgentSurface, ScopeID: target.ID,
+			Mode: LibraryBindingModePin, PinnedVersionID: v1.ID, CreatedBy: "usr_pg_" + suffix,
+		}); err != nil {
+			t.Fatalf("bind %s: %v", target.ID, err)
+		}
+	}
+	var beforeGen int64
+	if err := store.pool.QueryRow(ctx, `SELECT generation FROM narthex_library_skill_binding_generations WHERE skill_id=$1`, skill.ID).Scan(&beforeGen); err != nil {
+		t.Fatalf("read generation before: %v", err)
+	}
+	if _, err := store.GrantMCPClientSkillAuthoringLease(ctx, interactive.ID, MCPClientPrecondition{
+		ID: interactive.ID, Revision: interactive.Revision,
+	}, "usr_pg_owner"); err != nil {
+		t.Fatalf("grant lease: %v", err)
+	}
+	if _, err := store.RevokeMCPClient(ctx, interactive.ID, "usr_pg_admin", MCPClientPrecondition{
+		ID: interactive.ID, Revision: interactive.Revision,
+	}); err != nil {
+		t.Fatalf("RevokeMCPClient: %v", err)
+	}
+	var afterGen int64
+	if err := store.pool.QueryRow(ctx, `SELECT generation FROM narthex_library_skill_binding_generations WHERE skill_id=$1`, skill.ID).Scan(&afterGen); err != nil {
+		t.Fatalf("read generation after: %v", err)
+	}
+	if afterGen <= beforeGen {
+		t.Fatalf("expected generation bump: before=%d after=%d", beforeGen, afterGen)
+	}
+	bindings, err := store.LibrarySkillBindings(ctx, skill.ID)
+	if err != nil {
+		t.Fatalf("list bindings: %v", err)
+	}
+	if len(bindings) != 1 || bindings[0].ScopeID != unrelated.ID {
+		t.Fatalf("expected only unrelated binding to survive, got %+v", bindings)
+	}
+	var builtInCount int
+	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM narthex_library_skill_bindings WHERE skill_id=$1 AND scope_id=$2`, usingSynaxisSkillID, interactive.ID).Scan(&builtInCount); err != nil || builtInCount != 1 {
+		t.Fatalf("expected built-in binding preserved, count=%d err=%v", builtInCount, err)
+	}
+	lease, found, err := store.MCPClientSkillAuthoringLease(ctx, interactive.ID)
+	if err != nil || !found || lease.RevokedAt == nil || lease.RevokedBy != "usr_pg_admin" {
+		t.Fatalf("expected revoked lease by usr_pg_admin, found=%t lease=%+v err=%v", found, lease, err)
+	}
+	for _, target := range []MCPClient{interactive, workload} {
+		if _, err := store.UpsertLibrarySkillBinding(ctx, LibrarySkillBinding{
+			SkillID: skill.ID, ScopeKind: LibraryScopeAgentSurface, ScopeID: target.ID,
+			Mode: LibraryBindingModePin, PinnedVersionID: v1.ID, CreatedBy: "usr_pg_" + suffix,
+		}); !errors.Is(err, ErrMCPClientRevoked) {
+			t.Fatalf("revoked bind %s err=%v, want %v", target.ID, err, ErrMCPClientRevoked)
+		}
+	}
+
+	// Plain and bundle version CAS.
+	v2, err := store.createLibrarySkillVersionCAS(ctx, LibrarySkillVersion{
+		SkillID: skill.ID, Content: "# PG CAS Skill\n\nv2 body.", CreatedBy: "usr_pg_" + suffix,
+	}, nil, v1.ID)
+	if err != nil {
+		t.Fatalf("plain v2 CAS: %v", err)
+	}
+	if _, err := store.createLibrarySkillVersionCAS(ctx, LibrarySkillVersion{
+		SkillID: skill.ID, Content: "# PG CAS Skill\n\nstale.", CreatedBy: "usr_pg_" + suffix,
+	}, nil, v1.ID); !errors.Is(err, ErrLibrarySkillVersionConflict) {
+		t.Fatalf("stale plain v2 CAS err=%v, want %v", err, ErrLibrarySkillVersionConflict)
+	}
+	bundleContent := testSkillBundleFrontMatter(skill.Name, skill.Description, "# PG CAS Skill\n\nv3 bundle.")
+	content, bundle, err := normalizeLibrarySkillBundle(bundleContent, []LibrarySkillFileContent{
+		{Path: "references/pg.md", ContentType: "text/markdown", Data: []byte("# PG ref")},
+	})
+	if err != nil {
+		t.Fatalf("normalize bundle: %v", err)
+	}
+	bundle.FilesDeclared = true
+	if _, err := store.createLibrarySkillVersionCAS(ctx, LibrarySkillVersion{
+		SkillID: skill.ID, Content: content, CreatedBy: "usr_pg_" + suffix,
+	}, &bundle, v1.ID); !errors.Is(err, ErrLibrarySkillVersionConflict) {
+		t.Fatalf("stale bundle CAS err=%v, want %v", err, ErrLibrarySkillVersionConflict)
+	}
+	if _, err := store.createLibrarySkillVersionCAS(ctx, LibrarySkillVersion{
+		SkillID: skill.ID, Content: content, CreatedBy: "usr_pg_" + suffix,
+	}, &bundle, v2.ID); err != nil {
+		t.Fatalf("matching bundle CAS: %v", err)
+	}
+
+	// Description PATCH CAS.
+	current, found := store.LibrarySkill(ctx, skill.ID)
+	if !found {
+		t.Fatal("skill missing")
+	}
+	staleStamp := current.UpdatedAt.UTC().Add(-time.Minute)
+	if _, err := store.updateLibrarySkillDescriptionCAS(ctx, skill.ID, "Stale", &staleStamp); !errors.Is(err, ErrLibrarySkillVersionConflict) {
+		t.Fatalf("stale description CAS err=%v, want %v", err, ErrLibrarySkillVersionConflict)
+	}
+	updated, err := store.updateLibrarySkillDescriptionCAS(ctx, skill.ID, "Updated pg description", &current.UpdatedAt)
+	if err != nil || updated.Description != "Updated pg description" {
+		t.Fatalf("matching description CAS: updated=%+v err=%v", updated, err)
+	}
+}
+
+func TestPgLibraryChatReplyCannotBeReviewedOrPublished(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set TEST_DATABASE_URL to run the Postgres Library chat-reply publication parity test")
+	}
+	ctx := context.Background()
+	store, err := NewPgStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("NewPgStore: %v", err)
+	}
+	defer store.Close()
+
+	suffix := newPgFixtureSuffix()
+	client, err := store.CreateMCPClient(ctx, MCPClient{
+		Slug: "pg-chat-pub-" + suffix, Name: "PG Chat Pub", Subject: "usr_pg_" + suffix,
+		Kind: MCPClientKindInteractive, Status: MCPClientStatusActive,
+	})
+	if err != nil {
+		t.Fatalf("CreateMCPClient: %v", err)
+	}
+	_, reply, replyV, err := store.CreateLibraryMCPClientArtifactWithInitialVersion(
+		ctx,
+		client,
+		LibraryArtifact{Title: "PG Reply", Origin: LibraryArtifactOriginAgentDirect, ContentKind: LibraryContentChatReply},
+		LibraryArtifactVersion{Format: LibraryArtifactFormatMarkdown, Body: "Private PG reply"},
+	)
+	if err != nil {
+		t.Fatalf("CreateLibraryMCPClientArtifactWithInitialVersion: %v", err)
+	}
+	blank, blankV, err := store.CreateLibraryArtifactWithInitialVersion(ctx, LibraryArtifact{
+		Title: "PG Whitespace", Origin: LibraryArtifactOriginHuman, CreatedBy: "usr_pg_" + suffix,
+	}, LibraryArtifactVersion{Format: LibraryArtifactFormatMarkdown, Body: "   \n\t  "})
+	if err != nil {
+		t.Fatalf("CreateLibraryArtifactWithInitialVersion: %v", err)
+	}
+	defer func() {
+		for _, id := range []string{reply.ID, blank.ID} {
+			_, _ = store.pool.Exec(context.Background(), `DELETE FROM narthex_library_artifact_versions WHERE artifact_id=$1`, id)
+			_, _ = store.pool.Exec(context.Background(), `DELETE FROM narthex_library_artifacts WHERE id=$1`, id)
+		}
+		_, _ = store.pool.Exec(context.Background(), `DELETE FROM narthex_library_runs WHERE surface_ref=$1`, client.ID)
+		_, _ = store.pool.Exec(context.Background(), `DELETE FROM narthex_mcp_clients WHERE id=$1`, client.ID)
+	}()
+
+	if _, err := store.ReviewLibraryArtifactVersion(ctx, reply.ID, replyV.ID, LibraryRedactionApproved, "reviewer-pg", time.Now().UTC()); !errors.Is(err, ErrLibraryArtifactNotFound) {
+		t.Fatalf("pg review chat reply err=%v, want ErrLibraryArtifactNotFound", err)
+	}
+	if _, err := store.LibraryPublicationCandidate(ctx, reply.ID); !errors.Is(err, ErrLibraryArtifactNotFound) {
+		t.Fatalf("pg publication candidate chat reply err=%v, want ErrLibraryArtifactNotFound", err)
+	}
+	if _, err := store.ClaimLibraryPublicationCandidate(ctx, reply.ID, replyV.ID, replyV.Digest); !errors.Is(err, ErrLibraryArtifactNotFound) {
+		t.Fatalf("pg publication claim chat reply err=%v, want ErrLibraryArtifactNotFound", err)
+	}
+	if _, err := store.ReviewLibraryArtifactVersion(ctx, blank.ID, blankV.ID, LibraryRedactionApproved, "reviewer-pg", time.Now().UTC()); err != nil {
+		t.Fatalf("pg review blank artifact: %v", err)
+	}
+	if _, err := store.LibraryPublicationCandidate(ctx, blank.ID); !errors.Is(err, ErrLibraryPublicationNotReady) {
+		t.Fatalf("pg whitespace-only candidate err=%v, want ErrLibraryPublicationNotReady", err)
+	}
+}
+
+func TestPgCreateLibraryArtifactGrantRequireHeadEnforced(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set TEST_DATABASE_URL to run the Postgres Library grant RequireHead test")
+	}
+	ctx := context.Background()
+	store, err := NewPgStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("NewPgStore: %v", err)
+	}
+	defer store.Close()
+
+	suffix := newPgFixtureSuffix()
+	owner, err := store.CreateMCPClient(ctx, MCPClient{
+		Slug: "pg-rh-own-" + suffix, Name: "PG RH Owner", Subject: "usr_rh_own_" + suffix,
+		Kind: MCPClientKindInteractive, Status: MCPClientStatusActive,
+	})
+	if err != nil {
+		t.Fatalf("CreateMCPClient owner: %v", err)
+	}
+	recipient, err := store.CreateMCPClient(ctx, MCPClient{
+		Slug: "pg-rh-rec-" + suffix, Name: "PG RH Recipient", Subject: "usr_rh_rec_" + suffix,
+		Kind: MCPClientKindInteractive, Status: MCPClientStatusActive,
+	})
+	if err != nil {
+		t.Fatalf("CreateMCPClient recipient: %v", err)
+	}
+	artifact, v1, err := store.CreateLibraryArtifactWithInitialVersion(ctx, LibraryArtifact{
+		Title: "PG RequireHead", Origin: LibraryArtifactOriginHuman, CreatedBy: owner.Subject,
+	}, LibraryArtifactVersion{Format: LibraryArtifactFormatMarkdown, Body: "v1 body"})
+	if err != nil {
+		t.Fatalf("CreateLibraryArtifactWithInitialVersion: %v", err)
+	}
+	v2, err := store.CreateLibraryArtifactVersion(ctx, LibraryArtifactVersion{
+		ArtifactID: artifact.ID, Format: LibraryArtifactFormatMarkdown, Body: "v2 body", CreatedBy: owner.Subject,
+	})
+	if err != nil {
+		t.Fatalf("CreateLibraryArtifactVersion: %v", err)
+	}
+	defer func() {
+		_, _ = store.pool.Exec(context.Background(), `DELETE FROM narthex_library_artifact_grants WHERE artifact_id=$1`, artifact.ID)
+		_, _ = store.pool.Exec(context.Background(), `DELETE FROM narthex_library_artifact_versions WHERE artifact_id=$1`, artifact.ID)
+		_, _ = store.pool.Exec(context.Background(), `DELETE FROM narthex_library_artifacts WHERE id=$1`, artifact.ID)
+		_, _ = store.pool.Exec(context.Background(), `DELETE FROM narthex_mcp_clients WHERE id = ANY($1)`, []string{owner.ID, recipient.ID})
+	}()
+
+	if _, err := store.CreateLibraryArtifactGrant(ctx, LibraryArtifactGrant{
+		ArtifactID: artifact.ID, ArtifactVersionID: v1.ID, ArtifactVersionDigest: v1.Digest,
+		AgentSurfaceID: recipient.ID, CreatedBy: owner.Subject, RequireHead: true,
+	}); !errors.Is(err, ErrLibraryArtifactVersionNotFound) {
+		t.Fatalf("pg RequireHead non-head err=%v, want ErrLibraryArtifactVersionNotFound", err)
+	}
+
+	headGrant, err := store.CreateLibraryArtifactGrant(ctx, LibraryArtifactGrant{
+		ArtifactID: artifact.ID, ArtifactVersionID: v2.ID, ArtifactVersionDigest: v2.Digest,
+		AgentSurfaceID: recipient.ID, CreatedBy: owner.Subject, RequireHead: true,
+	})
+	if err != nil || headGrant.RequireHead {
+		t.Fatalf("pg RequireHead head grant=%+v err=%v", headGrant, err)
+	}
+	if _, err := store.RevokeLibraryArtifactGrant(ctx, artifact.ID, headGrant.ID, owner.Subject, time.Now().UTC()); err != nil {
+		t.Fatalf("RevokeLibraryArtifactGrant: %v", err)
+	}
+
+	nonHeadGrant, err := store.CreateLibraryArtifactGrant(ctx, LibraryArtifactGrant{
+		ArtifactID: artifact.ID, ArtifactVersionID: v1.ID, ArtifactVersionDigest: v1.Digest,
+		AgentSurfaceID: recipient.ID, CreatedBy: owner.Subject, RequireHead: false,
+	})
+	if err != nil || nonHeadGrant.ArtifactVersionID != v1.ID {
+		t.Fatalf("pg non-head grant=%+v err=%v", nonHeadGrant, err)
 	}
 }

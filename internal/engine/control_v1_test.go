@@ -110,7 +110,7 @@ func TestControlV1MetaReportsContractVersionAndCapabilities(t *testing.T) {
 			t.Fatal(err)
 		}
 		if meta.ControlContract != "v1" || meta.EngineVersion != "2026.09.1" || meta.ProvisionGeneration != 7 ||
-			strings.Join(meta.Capabilities, ",") != "mcp-clients,profile-binding,activation-snapshot,run-correlations,library-artifacts,connection-evidence,mcp-client-connections,connection-grants,personal-workload-connections,subject-access,caller-delegated-connections,connection-account-model,connection-integrations,account-linking-token,account-linking-standalone,knowledge-index,library-private-skills,library-private-skill-sharing,library-chat-artifacts" {
+			strings.Join(meta.Capabilities, ",") != "mcp-clients,profile-binding,activation-snapshot,run-correlations,library-artifacts,connection-evidence,mcp-client-connections,connection-grants,personal-workload-connections,subject-access,caller-delegated-connections,work-inspection-exclusions,connection-account-model,connection-integrations,account-linking-token,account-linking-standalone,knowledge-index,knowledge-lifecycle,library-private-skills,library-private-skill-sharing,library-chat-artifacts,outside-write-approval,approval-required-egress" {
 			t.Fatalf("%s meta=%+v", actor.role, meta)
 		}
 	}

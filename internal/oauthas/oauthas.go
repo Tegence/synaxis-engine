@@ -36,6 +36,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -174,6 +175,21 @@ type OAuthGrantRenewalStore interface {
 	RenewRefreshGrant(ctx context.Context, tokenHash string, expiresAt, now time.Time) error
 }
 
+// OAuthGrantReplayInspectStore is the optional read-only extension used by
+// hosted consent inspection (/authorize/inspect) to detect an already-decided
+// or in-flight consent request without consuming it.
+type OAuthGrantReplayInspectStore interface {
+	OAuthGrantStore
+	IsHostedConsentReplayUsed(ctx context.Context, requestKey string, now time.Time) (bool, error)
+}
+
+// HostedConsentEndpointInfo carries safe, Engine-verified metadata about the
+// target MCP endpoint for Platform's hosted consent UI.
+type HostedConsentEndpointInfo struct {
+	EndpointKind  string // "root", "connector", "bundle", or "client"
+	EndpointLabel string // human-readable label when known
+}
+
 // Server is the single-tenant AS. issuer is this service's public base URL.
 type Server struct {
 	issuer   string
@@ -230,6 +246,9 @@ type Server struct {
 	// hostedConsentReplacer replaces hostedConsentAuthorizer for an approval
 	// carrying the signed replace claim (see SetHostedConsentReplacer).
 	hostedConsentReplacer func(context.Context, string, string, string, string) error
+	// hostedConsentInspector performs read-only authorization and binding
+	// inspection for /authorize/inspect without mutating client bindings.
+	hostedConsentInspector func(context.Context, string, string, string, string) (HostedConsentEndpointInfo, error)
 	// localConsentAuthorizer is the self-hosted counterpart used only for a
 	// client-bound endpoint after the local console password has been verified.
 	// Self-hosted Engines have one durable administrator identity, rather than a
@@ -252,6 +271,12 @@ type Server struct {
 	// cimd fetches and caches Client ID Metadata Documents for https URL
 	// client IDs (cimd.go).
 	cimd *cimdResolver
+
+	// appFences says when an app was disconnected, by app ID (apps.go). It is
+	// guarded by mu and refreshed together with tokenGeneration.
+	appFences  map[string]time.Time
+	appTouchMu sync.Mutex
+	appTouched map[string]time.Time // app ID -> when its use was last recorded
 }
 
 func New(issuer, password, secret string) *Server {
@@ -271,6 +296,7 @@ func New(issuer, password, secret string) *Server {
 		hostedInFlightRequests: map[string]struct{}{},
 		now:                    time.Now,
 		consentThrottle:        ratelimit.New(10, 5*time.Minute),
+		appTouched:             map[string]time.Time{},
 	}
 	s.cimd = newCIMDResolver(func() time.Time { return s.now() })
 	return s
@@ -310,6 +336,15 @@ func (s *Server) SetHostedConsentReplacer(
 	fn func(context.Context, string, string, string, string) error,
 ) {
 	s.hostedConsentReplacer = fn
+}
+
+// SetHostedConsentInspector installs the read-only callback used by
+// /authorize/inspect to return safe endpoint metadata and binding status
+// without mutating any client binding. Configure it before serving requests.
+func (s *Server) SetHostedConsentInspector(
+	fn func(context.Context, string, string, string, string) (HostedConsentEndpointInfo, error),
+) {
+	s.hostedConsentInspector = fn
 }
 
 // SetLocalConsentAuthorizer installs the self-hosted authorization callback
@@ -379,9 +414,6 @@ func (s *Server) syncTokenGenerationWithHook(ctx context.Context, beforeBarrier 
 	if ctx == nil {
 		return errors.New("token generation context is required")
 	}
-	if beforeBarrier != nil {
-		beforeBarrier()
-	}
 	// Short-TTL cache: once this process has confirmed tokenGeneration against
 	// durable storage (or applied a local mutation, which is at least as fresh
 	// as any read), skip the redundant round trip for tokenGenerationCacheTTL.
@@ -402,6 +434,9 @@ func (s *Server) syncTokenGenerationWithHook(ctx context.Context, beforeBarrier 
 	s.mu.RUnlock()
 	if !syncedAt.IsZero() && s.now().Sub(syncedAt) < tokenGenerationCacheTTL {
 		return nil
+	}
+	if beforeBarrier != nil {
+		beforeBarrier()
 	}
 	// Serialize the durable read and local apply. Without this gate, two reads
 	// that both snapshot local G could observe durable H then J, apply H first,
@@ -429,8 +464,13 @@ func (s *Server) syncTokenGenerationWithHook(ctx context.Context, beforeBarrier 
 	if durable == "" {
 		return errors.New("read current token generation: store returned an empty generation")
 	}
+	fences, err := s.readAppFences(readCtx, store)
+	if err != nil {
+		return err
+	}
 
 	s.mu.Lock()
+	s.addAppFencesLocked(fences)
 	if s.tokenGeneration != observedLocal {
 		// Another local synchronization/revocation won while this durable read
 		// was in flight. Never overwrite it with the older snapshot.
@@ -801,6 +841,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/.well-known/oauth-authorization-server", s.handleASMeta)
 	mux.HandleFunc("/register", s.handleRegister)
 	mux.HandleFunc("/authorize", s.handleAuthorize)
+	mux.HandleFunc("/authorize/inspect", s.handleHostedConsentInspect)
 	mux.HandleFunc("/authorize/complete", s.handleHostedConsentComplete)
 	mux.HandleFunc("/token", s.handleToken)
 }
@@ -811,8 +852,14 @@ func (s *Server) prmURL() string { return s.issuer + "/.well-known/oauth-protect
 func (s *Server) handlePRM(w http.ResponseWriter, r *http.Request) {
 	// The resource reflects the requested path: bare well-known → /mcp; the
 	// path-appended form (…/oauth-protected-resource/mcp/team) → /mcp/team.
+	// Refuse unserved paths (such as /api/v1/mcp on a co-hosted ingress) so
+	// clients never mistakenly discover Synaxis as another product's AS.
 	resource := s.issuer + "/mcp"
 	if suffix := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/.well-known/oauth-protected-resource"), "/"); suffix != "" {
+		if suffix != "/mcp" && !strings.HasPrefix(suffix, "/mcp/") {
+			http.NotFound(w, r)
+			return
+		}
 		resource = s.issuer + suffix
 	}
 	writeJSON(w, 200, map[string]any{
@@ -856,7 +903,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	for _, u := range req.RedirectURIs {
 		canonical, ok := validClientRedirectURI(u)
 		if !ok || canonicalURIs[canonical] {
-			oauthErr(w, 400, "invalid_client_metadata", "redirect_uris must be unique absolute HTTPS URLs (loopback HTTP is allowed)")
+			oauthErr(w, 400, "invalid_client_metadata", "redirect_uris must be unique absolute HTTPS URLs, HTTP on a loopback address, cursor:// or an app's own reverse-domain scheme")
 			return
 		}
 		canonicalURIs[canonical] = true
@@ -871,21 +918,36 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// isAppScheme reports the lowercased scheme of an app installed on the person's
+// device: a domain name in reverse, as RFC 8252 Section 7.1 asks, or cursor,
+// which Cursor registers although that section advises against it. Any other
+// scheme stays refused, because an operating system gives many a meaning of its
+// own. Another program can claim the scheme and receive the code, but cannot
+// redeem it: S256 PKCE is mandatory. Platform keeps the same rule
+// (isConsentAppScheme in engine_consent.go).
+func isAppScheme(scheme string) bool {
+	return scheme == "cursor" || appSchemePattern.MatchString(scheme)
+}
+
+var appSchemePattern = regexp.MustCompile(`^[a-z][a-z0-9-]*(\.[a-z0-9-]+)+$`)
+
 // validClientRedirectURI applies the redirect boundary used at registration,
 // authorization, and hosted-consent completion. HTTPS is mandatory except for
-// loopback native clients; browser-executable schemes, credentials, fragments,
-// control characters, and oversized values are rejected.
+// native clients, which return to a loopback address or to their own scheme;
+// browser-executable schemes, credentials, fragments, control characters, and
+// oversized values are rejected.
 func validClientRedirectURI(raw string) (string, bool) {
 	if raw == "" || len(raw) > 2048 || strings.Contains(raw, "#") ||
 		strings.IndexFunc(raw, unicode.IsControl) >= 0 {
 		return "", false
 	}
 	u, err := url.Parse(raw)
-	if err != nil || !u.IsAbs() || u.Opaque != "" || u.Host == "" || u.User != nil || u.Fragment != "" {
+	if err != nil || !u.IsAbs() || u.Opaque != "" || u.User != nil || u.Fragment != "" {
 		return "", false
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != "https" && !(scheme == "http" && isLoopbackHost(u.Hostname())) {
+	// An app's own scheme needs no host: com.example.app:/callback.
+	if !isAppScheme(scheme) && (u.Host == "" || scheme != "https" && !(scheme == "http" && isLoopbackHost(u.Hostname()))) {
 		return "", false
 	}
 	decodedPath, err := url.PathUnescape(u.EscapedPath())
@@ -971,7 +1033,7 @@ func (s *Server) clientAllowsRedirect(clientID, redirectURI string) bool {
 }
 
 // ---- /authorize: validate + password-gated consent + issue code ----
-var consentTmpl = template.Must(template.New("c").Parse(`<!doctype html><html><head><meta name=viewport content="width=device-width,initial-scale=1"><title>Synaxis Engine — Authorize</title><style>body{font-family:system-ui;max-width:420px;margin:14vh auto;padding:0 20px;color:#222}h1{font-weight:600;font-size:20px}.b{background:#fff;border:1px solid #e8e5df;padding:24px;border-radius:6px}input{width:100%;padding:10px;border:1px solid #ccc;border-radius:4px;box-sizing:border-box;margin:8px 0}button{width:100%;padding:11px;background:#1a56db;color:#fff;border:none;border-radius:4px;font-size:15px}.e{color:#b91c1c;font-size:13px}.m{color:#555;font-size:13px}</style></head><body><div class=b><h1>Authorize Claude → Synaxis Engine</h1>{{if .ClientHost}}<p>Connecting <b>{{.ClientHost}}</b> to <b>{{.Resource}}</b>. Enter your console password to approve.</p><p class=m>It calls itself “{{.ClientName}}” and returns to {{.RedirectHost}}. Approve only if you trust {{.ClientHost}}.</p>{{if .Loopback}}<p class=e>This app returns to an address on its own computer, so any program there could use its name.</p>{{end}}{{else}}<p>Connecting <b>{{.Client}}</b> to <b>{{.Resource}}</b>. Enter your console password to approve.</p>{{end}}{{if .Err}}<p class=e>{{.Err}}</p>{{end}}<form method=post><input type=password name=password placeholder=Password autofocus>{{range $k,$v := .Fields}}<input type=hidden name="{{$k}}" value="{{$v}}">{{end}}<button>Approve</button></form></div></body></html>`))
+var consentTmpl = template.Must(template.New("c").Parse(`<!doctype html><html><head><meta name=viewport content="width=device-width,initial-scale=1"><title>Synaxis Engine — Authorize</title><style>body{font-family:system-ui;max-width:420px;margin:14vh auto;padding:0 20px;color:#222}h1{font-weight:600;font-size:20px}.b{background:#fff;border:1px solid #e8e5df;padding:24px;border-radius:6px}input{width:100%;padding:10px;border:1px solid #ccc;border-radius:4px;box-sizing:border-box;margin:8px 0}button{width:100%;padding:11px;background:#1a56db;color:#fff;border:none;border-radius:4px;font-size:15px}.e{color:#b91c1c;font-size:13px}.m{color:#555;font-size:13px}</style></head><body><div class=b><h1>Let an app use this Synaxis Engine?</h1>{{if .ClientHost}}<p>Connecting <b>{{.ClientHost}}</b> to <b>{{.Resource}}</b>. Enter your console password to approve.</p><p class=m>It calls itself “{{.ClientName}}” and returns to {{.RedirectHost}}. Approve only if you trust {{.ClientHost}}.</p>{{if .Loopback}}<p class=e>This app returns to an address on its own computer, so any program there could use its name.</p>{{end}}{{else}}<p>Connecting an app that returns to <b>{{.RedirectHost}}</b> to <b>{{.Resource}}</b>. Enter your console password to approve.</p><p class=m>Approve only if you started this connection yourself.</p>{{end}}{{if .Err}}<p class=e>{{.Err}}</p>{{end}}<form method=post><input type=password name=password placeholder=Password autofocus>{{range $k,$v := .Fields}}<input type=hidden name="{{$k}}" value="{{$v}}">{{end}}<button>Approve</button></form></div></body></html>`))
 
 func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
@@ -1059,7 +1121,7 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.hosted != nil {
-		s.beginHostedConsent(w, r, request)
+		s.beginHostedConsent(w, r, request, app)
 		return
 	}
 
@@ -1124,6 +1186,11 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) completeAuthorization(w http.ResponseWriter, r *http.Request, request authorizationRequest) {
+	if err := s.recordApproval(r.Context(), request, "local-admin"); err != nil {
+		log.Printf("oauthas: record approval: %v", err)
+		unavailable(w)
+		return
+	}
 	s.mu.Lock()
 	code, ok, err := s.createAuthorizationCodeLocked(r.Context(), request)
 	if err != nil {
@@ -1291,10 +1358,15 @@ func (s *Server) loadRefreshGrant(ctx context.Context, token string) (refreshGra
 	return grant, ok, nil
 }
 
+// FencedEpochPrefix marks an endpoint epoch minted after every grant began
+// carrying its epoch. A grant without one is older than such an epoch, so it
+// must not be upgraded into it, even when revoking its stored row failed.
+const FencedEpochPrefix = "e2."
+
 func resourceEpochMatches(expected, current string) bool {
 	// Empty is the legacy/in-memory representation for an endpoint epoch. New
 	// durable grants always carry a snapshot whenever one exists.
-	return expected == "" || expected == current
+	return expected == current || (expected == "" && !strings.HasPrefix(current, FencedEpochPrefix))
 }
 
 func revokedResourceEpochMatches(retired, grant string) bool {
@@ -1382,6 +1454,13 @@ func (s *Server) grantCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Unlock()
+	if gone, err := s.appDisconnectedSince(r.Context(), ac.clientID, ac.resource, ac.expires.Add(-codeTTL)); err != nil {
+		unavailable(w)
+		return
+	} else if gone {
+		oauthErr(w, 400, "invalid_grant", "the app was disconnected")
+		return
+	}
 	// Delivery stays outside the barrier so a slow client cannot block
 	// revocation. If RevokeAll wins before delivery, this response's generation
 	// is already invalid and its refresh grant has already been removed.
@@ -1464,6 +1543,13 @@ func (s *Server) grantRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Unlock()
+	if gone, err := s.appDisconnectedSince(r.Context(), g.clientID, g.resource, g.issued); err != nil {
+		unavailable(w)
+		return
+	} else if gone {
+		oauthErr(w, 400, "invalid_grant", "the app was disconnected")
+		return
+	}
 	s.renewRefreshGrant(r.Context(), rt, g)
 	writeJSON(w, 200, tokenResp(at, rt, "mcp"))
 }
@@ -1786,8 +1872,13 @@ func (s *Server) verifyAccess(tok, path string) (clientID, resource string, ok b
 	if err != nil {
 		return "", "", false
 	}
+	n, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil {
+		return "", "", false
+	}
 	s.mu.RLock()
 	epoch, ok := s.epochForLocked(string(resBytes))
+	fenced := s.appFencedLocked(string(cidBytes), string(resBytes), n)
 	signatureValid := ok && subtle.ConstantTimeCompare(
 		[]byte(parts[1]),
 		[]byte(s.sign(parts[0]+"|"+string(cidBytes)+"|"+string(resBytes)+"|"+epoch)),
@@ -1796,8 +1887,7 @@ func (s *Server) verifyAccess(tok, path string) (clientID, resource string, ok b
 	if !signatureValid {
 		return "", "", false // bound endpoint no longer exists or token was forged
 	}
-	n, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil || s.now().Unix() >= n {
+	if fenced || s.now().Unix() >= n {
 		return "", "", false
 	}
 	if string(resBytes) != strings.TrimRight(path, "/") {
@@ -1848,8 +1938,16 @@ func (s *Server) RequireAuth(next http.Handler) http.Handler {
 			s.rejectAccess(w, r)
 			return
 		}
+		s.touchApp(r.Context(), clientID, resource, accessIssuedAt(tok))
 		next.ServeHTTP(w, r)
 	})
+}
+
+// accessIssuedAt is when a verified access token was signed.
+func accessIssuedAt(tok string) time.Time {
+	exp, _, _ := strings.Cut(tok, ".")
+	n, _ := strconv.ParseInt(exp, 10, 64)
+	return time.Unix(n, 0).Add(-accessTTL)
 }
 
 func (s *Server) rejectAccess(w http.ResponseWriter, r *http.Request) {

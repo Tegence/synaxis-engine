@@ -57,7 +57,7 @@ CREATE INDEX IF NOT EXISTS narthex_oauth_hosted_consent_replays_expiry_idx
     ON narthex_oauth_hosted_consent_replays (expires_at);`
 
 func (s *PgStore) ensureOAuthGrantSchema(ctx context.Context) error {
-	if _, err := s.pool.Exec(ctx, oauthGrantSchema); err != nil {
+	if _, err := s.pool.Exec(ctx, oauthGrantSchema+oauthAppSchema); err != nil {
 		return err
 	}
 	return nil
@@ -66,6 +66,7 @@ func (s *PgStore) ensureOAuthGrantSchema(ctx context.Context) error {
 var _ oauthas.OAuthGrantStore = (*PgStore)(nil)
 var _ oauthas.OAuthGrantEpochStore = (*PgStore)(nil)
 var _ oauthas.OAuthGrantRenewalStore = (*PgStore)(nil)
+var _ oauthas.OAuthGrantReplayInspectStore = (*PgStore)(nil)
 
 func validateOAuthGrantFields(tokenHash, clientID, resource, generation string, expiresAt time.Time) error {
 	if len(tokenHash) < 32 || len(tokenHash) > 256 ||
@@ -261,6 +262,21 @@ func (s *PgStore) RevokeAllOAuthGrants(ctx context.Context) error {
 		return fmt.Errorf("commit OAuth revocation: %w", err)
 	}
 	return nil
+}
+
+func (s *PgStore) IsHostedConsentReplayUsed(ctx context.Context, requestKey string, now time.Time) (bool, error) {
+	if len(requestKey) < 16 || len(requestKey) > 512 || now.IsZero() {
+		return false, errors.New("invalid hosted consent replay lookup")
+	}
+	var used bool
+	if err := s.pool.QueryRow(ctx, `
+SELECT EXISTS (
+  SELECT 1 FROM narthex_oauth_hosted_consent_replays
+  WHERE replay_key=$1 AND expires_at > $2
+)`, requestKey, now).Scan(&used); err != nil {
+		return false, fmt.Errorf("inspect hosted consent replay: %w", err)
+	}
+	return used, nil
 }
 
 // ReserveHostedConsentReplay atomically claims both a Platform approval JTI

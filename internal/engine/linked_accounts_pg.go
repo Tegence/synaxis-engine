@@ -71,7 +71,7 @@ func (s *PgStore) encryptLinkedAccountPayloads(ctx context.Context, table, idCol
 			return nil
 		}
 		for _, payload := range payloads {
-			encrypted, err := s.enc(payload.raw)
+			encrypted, err := s.ensureEnc(payload.raw)
 			if err != nil {
 				return err
 			}
@@ -246,12 +246,12 @@ func (s *PgStore) MutateLinkedAccount(ctx context.Context, connectionID, id, sub
 		return LinkedAccountRecord{}, err
 	}
 	if mutation.Remove {
-		_, err = tx.Exec(ctx, `DELETE FROM narthex_linked_accounts WHERE id=$1`, id)
+		_, err = tx.Exec(ctx, `DELETE FROM narthex_linked_accounts WHERE id=$1 AND connection_name=$2 AND incarnation_id=$3 AND owner_subject=$4`, id, connectionID, parent.IncarnationID, subject)
 	} else {
 		var payload string
 		payload, err = s.encodeLinkedAccount(updated)
 		if err == nil {
-			_, err = tx.Exec(ctx, `UPDATE narthex_linked_accounts SET payload=$2 WHERE id=$1`, id, payload)
+			_, err = tx.Exec(ctx, `UPDATE narthex_linked_accounts SET payload=$2 WHERE id=$1 AND connection_name=$3 AND incarnation_id=$4 AND owner_subject=$5`, id, payload, connectionID, parent.IncarnationID, subject)
 		}
 	}
 	if err != nil {

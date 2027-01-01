@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 func validInspectionRead(method, path string) bool {
@@ -80,14 +81,27 @@ func (c *ConsoleAPI) allowPrivateToolPayload(w http.ResponseWriter, r *http.Requ
 	return true
 }
 
+type workInspectionMetadata struct {
+	InspectionRequired bool       `json:"inspectionRequired"`
+	ExcludedPrivate    bool       `json:"excludedPrivate,omitempty"`
+	RecordedAt         *time.Time `json:"recordedAt,omitempty"`
+}
+
 func (c *ConsoleAPI) approvalForActor(actor PlatformActor, call PendingCall) PendingCall {
 	private := c.privateApprovalPayload(actor, call)
 	canDecide := !private && call.Status == ApprovalPending
 	call.CanDecide = &canDecide
-	if private && actor.InspectionEventID == "" {
-		call.Args = nil
-		call.DecisionNote = ""
-		call.InspectionRequired = true
+	if private {
+		excluded := actorExcludesInspection(actor, call.CallerSubject)
+		if excluded || actor.InspectionEventID == "" {
+			call.Args = nil
+			call.DecisionNote = ""
+			if excluded {
+				call.InspectionExcluded = true
+			} else {
+				call.InspectionRequired = true
+			}
+		}
 	}
 	return call
 }
@@ -113,7 +127,7 @@ func (c *ConsoleAPI) handleControlWorkInspection(w http.ResponseWriter, r *http.
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid inspection resource"})
 		return
 	}
-	required := false
+	var resp workInspectionMetadata
 	switch input.Kind {
 	case "call":
 		id, err := strconv.ParseInt(input.ID, 10, 64)
@@ -133,7 +147,11 @@ func (c *ConsoleAPI) handleControlWorkInspection(w http.ResponseWriter, r *http.
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "call not found"})
 			return
 		}
-		required = c.privateCallPayload(actor, record)
+		resp.InspectionRequired = c.privateCallPayload(actor, record)
+		if !record.TS.IsZero() {
+			ts := record.TS.UTC()
+			resp.RecordedAt = &ts
+		}
 	case "approvals":
 		if input.ID != "pending" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid approval collection"})
@@ -149,15 +167,21 @@ func (c *ConsoleAPI) handleControlWorkInspection(w http.ResponseWriter, r *http.
 		}
 		for _, call := range calls {
 			if c.visibleApproval(r.Context(), actor, call) && c.privateApprovalPayload(actor, call) {
-				required = true
-				break
+				if actorExcludesInspection(actor, call.CallerSubject) {
+					resp.ExcludedPrivate = true
+				} else {
+					resp.InspectionRequired = true
+				}
+				if resp.InspectionRequired && resp.ExcludedPrivate {
+					break
+				}
 			}
 		}
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid inspection resource"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"inspectionRequired": required})
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func auditCallerSubject(ctx context.Context) string {
@@ -193,13 +217,38 @@ func validWorkCallMutation(method, path string) bool {
 	return err == nil && id > 0 && strconv.FormatInt(id, 10) == parts[3]
 }
 
+// workSummaryPath reports a read that lists calls and is narrowed to the signed
+// subjects.
+func workSummaryPath(path string) bool {
+	return path == "/api/logs" || path == "/api/activity/calls" || path == "/api/activity/summary"
+}
+
 func validWorkSubjects(subjects, method, path string) bool {
 	if subjects == "" {
 		return true
 	}
-	if len(subjects) > 16000 || (!validInspectionRead(method, path) && !validWorkCallMutation(method, path) && !(method == http.MethodGet && path == "/api/logs") && !(method == http.MethodPost && path == "/control/v1/work-inspection")) {
+	if len(subjects) > 16000 || (!validInspectionRead(method, path) && !validWorkCallMutation(method, path) && !(method == http.MethodGet && workSummaryPath(path)) && !(method == http.MethodPost && path == "/control/v1/work-inspection")) {
 		return false
 	}
+	return validUniqueActorSubjectList(subjects)
+}
+
+func validInspectionExcludedSubjects(subjects, role, method, path string) bool {
+	if subjects == "" {
+		return true
+	}
+	if role != "owner" && role != "admin" {
+		return false
+	}
+	allowedRoute := (method == http.MethodGet && path == "/api/approvals") ||
+		(method == http.MethodPost && path == "/control/v1/work-inspection")
+	if len(subjects) > 16000 || !allowedRoute {
+		return false
+	}
+	return validUniqueActorSubjectList(subjects)
+}
+
+func validUniqueActorSubjectList(subjects string) bool {
 	parts := strings.Split(subjects, ",")
 	if len(parts) > 100 {
 		return false
@@ -212,4 +261,16 @@ func validWorkSubjects(subjects, method, path string) bool {
 		seen[subject] = true
 	}
 	return true
+}
+
+func actorExcludesInspection(actor PlatformActor, subject string) bool {
+	if subject == "" || actor.InspectionExcludedSubjects == "" {
+		return false
+	}
+	for _, excluded := range strings.Split(actor.InspectionExcludedSubjects, ",") {
+		if excluded == subject {
+			return true
+		}
+	}
+	return false
 }

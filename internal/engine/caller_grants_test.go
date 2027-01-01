@@ -750,7 +750,7 @@ func TestCallerDelegatedRevisionChurnYieldsConnectionChangedOnce(t *testing.T) {
 	f.origin.onExchange = func() {
 		once.Do(func() {
 			current, _ := f.store.Account("delegated")
-			if _, err := f.store.SetBearerToken(ctx, current.Name, current.IncarnationID, "listing-key-2", current.Revision); err != nil {
+			if _, err := f.store.SetBearerToken(ctx, current.Name, current.IncarnationID, "listing-key-2", "usr_test", current.Revision); err != nil {
 				t.Errorf("re-PUT token: %v", err)
 			}
 			if _, err := f.gateway.ReplaceAccount(ctx, current.Name); err != nil {

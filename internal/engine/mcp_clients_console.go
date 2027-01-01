@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -117,6 +118,39 @@ func (c *ConsoleAPI) mcpClientSkillAuthoringStore() (LibraryMCPClientSkillAuthor
 func (c *ConsoleAPI) refreshMCPClientProjection(ctx context.Context) {
 	if c.gw != nil {
 		_ = c.gw.RefreshMCPClients(ctx)
+	}
+}
+
+// cleanupMCPClientLifecycle cancels parked approvals and revokes stale-epoch
+// standing allowances after a durable MCP client lifecycle write commits.
+// Failures are logged rather than surfaced as HTTP errors because the durable
+// write already succeeded and runtime checks fail closed.
+func (c *ConsoleAPI) cleanupMCPClientLifecycle(ctx context.Context, actor PlatformActor, slugs []string, keepGenerations map[string]string, cancelNote string) {
+	if c.gw == nil || len(slugs) == 0 {
+		return
+	}
+	cleanupCtx, cancel := approvalWriteContext(ctx)
+	defer cancel()
+	cancelActor := "engine"
+	if actor.UserID != "" {
+		cancelActor = "platform:" + actor.UserID
+		cleanupCtx = withPlatformActor(cleanupCtx, actor)
+	}
+	seen := make(map[string]struct{}, len(slugs))
+	for _, slug := range slugs {
+		if slug == "" {
+			continue
+		}
+		if _, dup := seen[slug]; dup {
+			continue
+		}
+		seen[slug] = struct{}{}
+		if _, err := c.gw.CancelEndpointApprovals(cleanupCtx, slug, cancelActor, cancelNote); err != nil {
+			log.Printf("engine: cancel pending approvals for MCP client %q: %v", slug, err)
+		}
+		if err := c.gw.revokeClientAllowances(cleanupCtx, slug, keepGenerations[slug]); err != nil {
+			log.Printf("engine: revoke standing allowances for MCP client %q: %v", slug, err)
+		}
 	}
 }
 
@@ -401,6 +435,10 @@ func (c *ConsoleAPI) createMCPClient(w http.ResponseWriter, r *http.Request, wir
 		return
 	}
 	name := strings.TrimSpace(request.Name)
+	if hasDisallowedSingleLineRunes(name) {
+		wire.writeFailure(w, newConsoleFailure(http.StatusBadRequest, controlCodeValidationFailed, "name must be one line without control or hidden formatting characters"))
+		return
+	}
 	if wire.control {
 		// The control contract treats the caller-chosen slug as a natural key:
 		// a retried create whose body matches the stored active registration
@@ -505,6 +543,10 @@ func (c *ConsoleAPI) serveMCPClientByID(w http.ResponseWriter, r *http.Request, 
 			wire.writeFailure(w, newConsoleFailure(http.StatusBadRequest, controlCodeValidationFailed, "name and revision are required"))
 			return
 		}
+		if name != client.Name && hasDisallowedSingleLineRunes(name) {
+			wire.writeFailure(w, newConsoleFailure(http.StatusBadRequest, controlCodeValidationFailed, "name must be one line without control or hidden formatting characters"))
+			return
+		}
 		update := MCPClient{ID: client.ID, Name: name}
 		if request.LibraryProjection != nil {
 			projection, err := normalizeLibraryProjection(*request.LibraryProjection)
@@ -535,6 +577,17 @@ func (c *ConsoleAPI) serveMCPClientByID(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 		c.refreshMCPClientProjection(r.Context())
+		if updated.Epoch != client.Epoch {
+			cancelNote := "MCP client settings changed"
+			attestorChanged := updated.RuntimeAttestorPublicKey != client.RuntimeAttestorPublicKey
+			projectionChanged := updated.LibraryProjection != client.LibraryProjection
+			if attestorChanged && !projectionChanged {
+				cancelNote = "MCP client runtime attestor changed"
+			} else if projectionChanged && !attestorChanged {
+				cancelNote = "MCP client library settings changed"
+			}
+			c.cleanupMCPClientLifecycle(r.Context(), actor, []string{updated.Slug}, map[string]string{updated.Slug: updated.Epoch}, cancelNote)
+		}
 		writeJSON(w, http.StatusOK, c.toMCPClientDTO(actor, updated))
 	default:
 		wire.writeMethodNotAllowed(w, "GET, PATCH")
@@ -611,6 +664,9 @@ func (c *ConsoleAPI) serveMCPClientNamespaces(w http.ResponseWriter, r *http.Req
 		return
 	}
 	c.refreshMCPClientProjection(r.Context())
+	if updated.Epoch != client.Epoch {
+		c.cleanupMCPClientLifecycle(r.Context(), actor, []string{updated.Slug}, map[string]string{updated.Slug: updated.Epoch}, "MCP client access changed")
+	}
 	writeJSON(w, http.StatusOK, c.toMCPClientDTO(actor, updated))
 }
 
@@ -650,12 +706,43 @@ func (c *ConsoleAPI) serveMCPClientRevoke(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusOK, c.toMCPClientDTO(actor, client))
 		return
 	}
+	revokedSlugs := []string{client.Slug}
+	revokedClientIDs := []string{client.ID}
+	if all, err := store.MCPClients(r.Context()); err == nil {
+		for _, linked := range all {
+			if linked.InteractiveClientID == client.ID && linked.Status == MCPClientStatusActive {
+				revokedSlugs = append(revokedSlugs, linked.Slug)
+				revokedClientIDs = append(revokedClientIDs, linked.ID)
+			}
+		}
+	}
 	revoked, err := store.RevokeMCPClient(r.Context(), client.ID, actor.UserID, MCPClientPrecondition{ID: client.ID, Revision: request.Revision})
 	if err != nil {
 		wire.writeFailure(w, mcpClientFailure(err))
 		return
 	}
+	// Re-scan after the atomic revoke commit so any linked workload created
+	// between the pre-check and the store lock is also cleaned up.
+	if all, err := store.MCPClients(r.Context()); err == nil {
+		for _, linked := range all {
+			if linked.InteractiveClientID == client.ID {
+				revokedSlugs = append(revokedSlugs, linked.Slug)
+				revokedClientIDs = append(revokedClientIDs, linked.ID)
+			}
+		}
+	}
 	c.refreshMCPClientProjection(r.Context())
+	c.cleanupMCPClientLifecycle(r.Context(), actor, revokedSlugs, nil, "MCP client was revoked")
+	if c.browserSignIn != nil {
+		seenIDs := make(map[string]struct{}, len(revokedClientIDs))
+		for _, id := range revokedClientIDs {
+			if _, dup := seenIDs[id]; dup {
+				continue
+			}
+			seenIDs[id] = struct{}{}
+			c.browserSignIn.revokeBrowserRuns(r.Context(), "", "", id, "", "MCP client was revoked")
+		}
+	}
 	writeJSON(w, http.StatusOK, c.toMCPClientDTO(actor, revoked))
 }
 
@@ -699,6 +786,10 @@ func (c *ConsoleAPI) serveMCPClientOAuthReset(w http.ResponseWriter, r *http.Req
 		return
 	}
 	c.refreshMCPClientProjection(r.Context())
+	c.cleanupMCPClientLifecycle(r.Context(), actor, []string{updated.Slug}, map[string]string{updated.Slug: updated.Epoch}, "MCP client sign-in was reset")
+	if c.browserSignIn != nil {
+		c.browserSignIn.revokeBrowserRuns(r.Context(), "", "", updated.ID, "", "MCP client sign-in was reset")
+	}
 	writeJSON(w, http.StatusOK, c.toMCPClientDTO(actor, updated))
 }
 
@@ -754,6 +845,9 @@ func (c *ConsoleAPI) serveMCPClientProfileBinding(w http.ResponseWriter, r *http
 			return
 		}
 		c.refreshMCPClientProjection(r.Context())
+		if bound.Epoch != client.Epoch {
+			c.cleanupMCPClientLifecycle(r.Context(), actor, []string{bound.Slug}, map[string]string{bound.Slug: bound.Epoch}, "MCP client profile binding changed")
+		}
 		writeJSON(w, http.StatusOK, c.toMCPClientDTO(actor, bound))
 	case http.MethodDelete:
 		var request struct {
@@ -773,6 +867,9 @@ func (c *ConsoleAPI) serveMCPClientProfileBinding(w http.ResponseWriter, r *http
 			return
 		}
 		c.refreshMCPClientProjection(r.Context())
+		if unbound.Epoch != client.Epoch {
+			c.cleanupMCPClientLifecycle(r.Context(), actor, []string{unbound.Slug}, map[string]string{unbound.Slug: unbound.Epoch}, "MCP client profile binding cleared")
+		}
 		writeJSON(w, http.StatusOK, c.toMCPClientDTO(actor, unbound))
 	default:
 		wire.writeMethodNotAllowed(w, "PUT, DELETE")

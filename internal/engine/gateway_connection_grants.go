@@ -18,18 +18,29 @@ func (g *Gateway) connectionGrantHandler(slug, grantID string, account Account, 
 		}
 		return inner(withMemberCaller(ctx, memberCaller{subject: client.Subject, workload: client.Kind == MCPClientKindWorkload}), req)
 	}
+	parked := g.approvalHandler(slug, account, bare, tool, guarded)
 	var dispatch server.ToolHandlerFunc = guarded
 	// Pre-existing behaviour: a shared grant parks only tools readOnlyTool
 	// classifies as mutating (annotation, else name heuristic).
 	if !readOnlyTool(tool, bare) {
-		dispatch = g.allowanceGate(account, bare, guarded, g.approvalHandler(slug, account, bare, tool, guarded))
+		dispatch = g.allowanceGate(account, bare, guarded, parked)
 	}
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		client, ok := g.clientMayUseGrantedTool(ctx, slug, grantID, account, bare)
 		if !ok {
 			return mcp.NewToolResultError("this shared tool grant is no longer available"), nil
 		}
-		return dispatch(withMemberCaller(ctx, memberCaller{subject: client.Subject, workload: client.Kind == MCPClientKindWorkload}), req)
+		ctx = withMemberCaller(ctx, memberCaller{subject: client.Subject, workload: client.Kind == MCPClientKindWorkload})
+		// A workload client under an egress mark, or a run that has read
+		// Praxis, parks with the stricter read test and never through a
+		// standing allowance (egress_policy.go).
+		if client.Kind == MCPClientKindWorkload {
+			held, err := g.clientEgressHeld(ctx, client.ID)
+			if egressHoldsCall(held || err != nil, account, bare, tool, req) {
+				return parked(ctx, req)
+			}
+		}
+		return dispatch(ctx, req)
 	}
 }
 func (g *Gateway) clientMayUseGrantedTool(ctx context.Context, slug, grantID string, snapshot Account, bare string) (MCPClient, bool) {

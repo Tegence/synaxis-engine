@@ -21,10 +21,12 @@ const (
 )
 
 var (
-	ErrApprovalNotFound   = errors.New("approval not found")
-	ErrApprovalNotPending = errors.New("approval is no longer pending")
-	ErrApprovalExpired    = errors.New("approval has expired")
-	ErrApprovalNotDue     = errors.New("approval has not reached its deadline")
+	ErrApprovalNotFound        = errors.New("approval not found")
+	ErrApprovalNotPending      = errors.New("approval is no longer pending")
+	ErrApprovalExpired         = errors.New("approval has expired")
+	ErrApprovalNotDue          = errors.New("approval has not reached its deadline")
+	ErrApprovalInvalidDecision = errors.New("invalid approval decision")
+	ErrApprovalToolHeld        = errors.New("tool is on hold pending review")
 )
 
 // PendingCall is the durable audit record of one approval-gated tool call.
@@ -42,6 +44,7 @@ type PendingCall struct {
 	// of the parent MCP connection's managers and one-time notification links.
 	PrivateOwnerSubject string         `json:"-"`
 	InspectionRequired  bool           `json:"inspectionRequired,omitempty"`
+	InspectionExcluded  bool           `json:"inspectionExcluded,omitempty"`
 	CanDecide           *bool          `json:"canDecide,omitempty"`
 	ID                  string         `json:"id"`
 	TS                  time.Time      `json:"ts"`
@@ -79,6 +82,26 @@ type PendingCall struct {
 	AccountIncarnationID  string `json:"account_incarnation_id,omitempty"`
 	AccountRevision       int64  `json:"account_revision,omitempty"`
 	ConnectionNamespaceID string `json:"connection_namespace_id,omitempty"`
+
+	// EndpointKind and EndpointGeneration bind the row to the endpoint it came
+	// in on, for the one-time retry approval kept in Retry (approval_retries.go).
+	EndpointKind       string `json:"-"`
+	EndpointGeneration string `json:"-"`
+	// RequestEnded is set only on a cancelled call whose own waiter closed it
+	// because the MCP request ended. Any other cancellation, and any row an
+	// older Engine cancelled, was not simply left unanswered.
+	RequestEnded bool               `json:"-"`
+	Retry        approvalRetryGrant `json:"-"`
+	// ArgsDigest and RetryView are filled for the console only. The digest is
+	// sent with the arguments it names, never without them.
+	ArgsDigest string         `json:"argsDigest,omitempty"`
+	RetryView  *ApprovalRetry `json:"retry,omitempty"`
+	// AgentName is the name of the agent Connector is the endpoint of. Filled
+	// for the console only, because an agent's endpoint slug says nothing.
+	AgentName string `json:"agentName,omitempty"`
+	// AccountName is the display name of the connection the call would use.
+	// Filled for the console only, and not for another member's private call.
+	AccountName string `json:"accountName,omitempty"`
 }
 
 // ApprovalDecision is the human decision metadata persisted with a terminal
@@ -108,11 +131,24 @@ type ApprovalLifecycle interface {
 	DecidePending(ctx context.Context, id string, decision ApprovalDecision) (PendingCall, error)
 	ExpirePending(ctx context.Context, id string, now time.Time) (PendingCall, error)
 	CancelPending(ctx context.Context, id, actor, note string) (PendingCall, error)
+	// CancelEndedRequest is CancelPending for the call's own waiter, when its
+	// MCP request ended before anyone decided. It alone sets RequestEnded, and
+	// never on a row something else has already closed.
+	CancelEndedRequest(ctx context.Context, id string) (PendingCall, error)
 	ApprovalCall(ctx context.Context, id string) (PendingCall, bool, error)
+}
+
+// approvalDecisionTransitionStore reports whether DecidePending actually
+// transitioned a pending row to decision.Status rather than answering an
+// idempotent retry of an already-decided row.
+type approvalDecisionTransitionStore interface {
+	decidePendingTransition(ctx context.Context, id string, decision ApprovalDecision) (PendingCall, bool, error)
 }
 
 // Retain recent history and any older request that can still be decided.
 const maxPendingRecords = 500
+
+const requestEndedNote = "MCP request cancelled before approval"
 
 const (
 	maxApprovalActorBytes = 128
@@ -162,6 +198,8 @@ func normalizePendingCall(p *PendingCall) error {
 	p.DecidedAt = nil
 	p.DecidedBy = ""
 	p.DecisionNote = ""
+	p.RequestEnded = false
+	p.Retry = approvalRetryGrant{}
 	p.AccountIncarnationID = strings.TrimSpace(p.AccountIncarnationID)
 	p.ConnectionNamespaceID = strings.TrimSpace(p.ConnectionNamespaceID)
 	if p.AccountRevision < 0 {
@@ -185,37 +223,89 @@ func pendingCallBoundToAccount(p PendingCall, account Account) bool {
 func normalizeHumanDecision(decision ApprovalDecision) (ApprovalDecision, error) {
 	decision.Status = strings.TrimSpace(decision.Status)
 	if decision.Status != ApprovalApproved && decision.Status != ApprovalDenied {
-		return ApprovalDecision{}, fmt.Errorf("invalid decision %q (want %q or %q)", decision.Status, ApprovalApproved, ApprovalDenied)
+		return ApprovalDecision{}, fmt.Errorf("%w: invalid decision %q (want %q or %q)", ErrApprovalInvalidDecision, decision.Status, ApprovalApproved, ApprovalDenied)
+	}
+	if hasUnsafeActivityText(decision.Actor) {
+		return ApprovalDecision{}, fmt.Errorf("%w: approval actor contains unsupported control or formatting characters", ErrApprovalInvalidDecision)
+	}
+	if hasUnsafeActivityText(decision.Note) {
+		return ApprovalDecision{}, fmt.Errorf("%w: approval note contains unsupported control or formatting characters", ErrApprovalInvalidDecision)
 	}
 	decision.Actor = strings.TrimSpace(decision.Actor)
 	if decision.Actor == "" {
 		decision.Actor = "console"
 	}
 	if len(decision.Actor) > maxApprovalActorBytes {
-		return ApprovalDecision{}, fmt.Errorf("approval actor exceeds %d bytes", maxApprovalActorBytes)
+		return ApprovalDecision{}, fmt.Errorf("%w: approval actor exceeds %d bytes", ErrApprovalInvalidDecision, maxApprovalActorBytes)
 	}
 	decision.Note = strings.TrimSpace(decision.Note)
 	if len(decision.Note) > maxApprovalNoteBytes {
-		return ApprovalDecision{}, fmt.Errorf("approval note exceeds %d bytes", maxApprovalNoteBytes)
+		return ApprovalDecision{}, fmt.Errorf("%w: approval note exceeds %d bytes", ErrApprovalInvalidDecision, maxApprovalNoteBytes)
 	}
 	return decision, nil
 }
 
+func cloneAnyValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = cloneAnyValue(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, val := range x {
+			out[i] = cloneAnyValue(val)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func copyTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	return &cp
+}
+
 func copyPendingCall(p PendingCall) PendingCall {
 	cp := p
+	if p.CanDecide != nil {
+		v := *p.CanDecide
+		cp.CanDecide = &v
+	}
 	if p.Args != nil {
 		cp.Args = make(map[string]any, len(p.Args))
 		for k, v := range p.Args {
-			cp.Args[k] = v
+			cp.Args[k] = cloneAnyValue(v)
 		}
 	}
-	if p.ExpiresAt != nil {
-		t := *p.ExpiresAt
-		cp.ExpiresAt = &t
+	cp.ExpiresAt = copyTimePtr(p.ExpiresAt)
+	cp.DecidedAt = copyTimePtr(p.DecidedAt)
+	cp.Retry = approvalRetryGrant{
+		ApprovedAt: copyTimePtr(p.Retry.ApprovedAt),
+		ApprovedBy: p.Retry.ApprovedBy,
+		ExpiresAt:  copyTimePtr(p.Retry.ExpiresAt),
+		UsedAt:     copyTimePtr(p.Retry.UsedAt),
 	}
-	if p.DecidedAt != nil {
-		t := *p.DecidedAt
-		cp.DecidedAt = &t
+	if p.RetryView != nil {
+		rv := *p.RetryView
+		rv.ApprovedAt = copyTimePtr(p.RetryView.ApprovedAt)
+		rv.ExpiresAt = copyTimePtr(p.RetryView.ExpiresAt)
+		rv.UsedAt = copyTimePtr(p.RetryView.UsedAt)
+		cp.RetryView = &rv
+	}
+	if p.Annotations != nil {
+		cp.Annotations = &ToolHints{
+			ReadOnly:    copyHint(p.Annotations.ReadOnly),
+			Destructive: copyHint(p.Annotations.Destructive),
+			Idempotent:  copyHint(p.Annotations.Idempotent),
+			OpenWorld:   copyHint(p.Annotations.OpenWorld),
+		}
 	}
 	return cp
 }
@@ -263,10 +353,15 @@ func (s *FileStore) SetDecision(ctx context.Context, id, status string) error {
 	return err
 }
 
-func (s *FileStore) DecidePending(_ context.Context, id string, decision ApprovalDecision) (PendingCall, error) {
+func (s *FileStore) DecidePending(ctx context.Context, id string, decision ApprovalDecision) (PendingCall, error) {
+	p, _, err := s.decidePendingTransition(ctx, id, decision)
+	return p, err
+}
+
+func (s *FileStore) decidePendingTransition(_ context.Context, id string, decision ApprovalDecision) (PendingCall, bool, error) {
 	decision, err := normalizeHumanDecision(decision)
 	if err != nil {
-		return PendingCall{}, err
+		return PendingCall{}, false, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -278,18 +373,18 @@ func (s *FileStore) DecidePending(_ context.Context, id string, decision Approva
 		now := time.Now()
 		if p.Status == ApprovalPending && approvalIsDue(*p, now) {
 			stampApprovalDecision(p, ApprovalExpired, "engine", "approval deadline elapsed", now)
-			return copyPendingCall(*p), ErrApprovalExpired
+			return copyPendingCall(*p), false, ErrApprovalExpired
 		}
 		if p.Status != ApprovalPending {
 			if p.Status == decision.Status { // safe retry of the same button press
-				return copyPendingCall(*p), nil
+				return copyPendingCall(*p), false, nil
 			}
-			return copyPendingCall(*p), ErrApprovalNotPending
+			return copyPendingCall(*p), false, ErrApprovalNotPending
 		}
 		stampApprovalDecision(p, decision.Status, decision.Actor, decision.Note, now)
-		return copyPendingCall(*p), nil
+		return copyPendingCall(*p), true, nil
 	}
-	return PendingCall{}, ErrApprovalNotFound
+	return PendingCall{}, false, ErrApprovalNotFound
 }
 
 func (s *FileStore) ExpirePending(_ context.Context, id string, now time.Time) (PendingCall, error) {
@@ -316,6 +411,14 @@ func (s *FileStore) ExpirePending(_ context.Context, id string, now time.Time) (
 }
 
 func (s *FileStore) CancelPending(_ context.Context, id, actor, note string) (PendingCall, error) {
+	return s.cancelPending(id, actor, note, false)
+}
+
+func (s *FileStore) CancelEndedRequest(_ context.Context, id string) (PendingCall, error) {
+	return s.cancelPending(id, "engine", requestEndedNote, true)
+}
+
+func (s *FileStore) cancelPending(id, actor, note string, requestEnded bool) (PendingCall, error) {
 	actor = strings.TrimSpace(actor)
 	if actor == "" {
 		actor = "engine"
@@ -343,6 +446,7 @@ func (s *FileStore) CancelPending(_ context.Context, id, actor, note string) (Pe
 			return copyPendingCall(*p), ErrApprovalNotPending
 		}
 		stampApprovalDecision(p, ApprovalCancelled, actor, note, now)
+		p.RequestEnded = requestEnded
 		return copyPendingCall(*p), nil
 	}
 	return PendingCall{}, ErrApprovalNotFound

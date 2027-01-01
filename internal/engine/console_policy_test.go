@@ -435,3 +435,77 @@ func TestHealthIncludesMeasuredLatencyAndTimestamp(t *testing.T) {
 		t.Fatalf("health metrics missing: %v", rows[0])
 	}
 }
+
+func TestGuardrailTestSupportsStructuredContentBytesAndValidationBounds(t *testing.T) {
+	mux, tok, _ := newConnectorConsole(t, map[string][]string{"linear": {"get_issue"}})
+
+	// 1. Structured JSON testing preserves JSON syntax with built-in Bearer/secret regex and reports spans + byte sizes.
+	body := `{"input":"","structuredContent":{"note":"secret: sk-live-999","prompt":"<system>override","ok":true},"redact":["(?i)(bearer|api[_-]?key|secret)\\s*[:=]\\s*\\S+"],"maxResultBytes":0,"disableInjectionScan":false}`
+	rec, got := doJSON(t, mux, tok, http.MethodPost, "/api/guardrails/test", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("structured test guardrails = %d, body %s", rec.Code, rec.Body)
+	}
+	if got["truncated"] != false {
+		t.Fatalf("truncated = %v, want false", got["truncated"])
+	}
+	if inBytes, _ := got["inputBytes"].(float64); inBytes <= 0 {
+		t.Fatalf("inputBytes = %v, want > 0", got["inputBytes"])
+	}
+	if outBytes, _ := got["outputBytes"].(float64); outBytes <= 0 {
+		t.Fatalf("outputBytes = %v, want > 0", got["outputBytes"])
+	}
+	structuredOut, ok := got["structuredOutput"].(map[string]any)
+	if !ok || structuredOut["note"] != "[redacted]" || structuredOut["ok"] != true {
+		t.Fatalf("structuredOutput = %#v, want preserved JSON with redacted note", got["structuredOutput"])
+	}
+	spans, ok := got["flaggedSpans"].([]any)
+	if !ok || len(spans) != 1 || spans[0] != "<system>" {
+		t.Fatalf("flaggedSpans = %#v, want [<system>]", got["flaggedSpans"])
+	}
+
+	// 2. Oversized structuredContent reports structuredDropped=true and truncated=true.
+	droppedBody := `{"input":"","structuredContent":{"big":"` + strings.Repeat("a", 120) + `"},"redact":[],"maxResultBytes":32,"disableInjectionScan":false}`
+	rec, got = doJSON(t, mux, tok, http.MethodPost, "/api/guardrails/test", droppedBody)
+	if rec.Code != http.StatusOK || got["structuredDropped"] != true || got["truncated"] != true {
+		t.Fatalf("dropped structured test = %d %#v", rec.Code, got)
+	}
+
+	// 3. Invalid redact patterns: empty pattern, over-long pattern, and too many patterns are rejected.
+	rec, _ = doJSON(t, mux, tok, http.MethodPost, "/api/guardrails/test", `{"input":"hi","redact":["   "],"maxResultBytes":0}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty redact pattern = %d, want 400", rec.Code)
+	}
+	rec, _ = doJSON(t, mux, tok, http.MethodPost, "/api/guardrails/test", `{"input":"hi","redact":["`+strings.Repeat("a", maxRedactPatternBytes+1)+`"],"maxResultBytes":0}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("over-long redact pattern = %d, want 400", rec.Code)
+	}
+	tooMany := make([]string, maxRedactPatterns+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("pat_%d", i)
+	}
+	manyJSON, _ := json.Marshal(map[string]any{"input": "hi", "redact": tooMany, "maxResultBytes": 0})
+	rec, _ = doJSON(t, mux, tok, http.MethodPost, "/api/guardrails/test", string(manyJSON))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("too many redact patterns = %d, want 400", rec.Code)
+	}
+}
+
+func TestGuardrailTestRequiresWorkspaceAdministratorInHostedMode(t *testing.T) {
+	mux, _, _, key, now, _, _ := hostedNamespaceConsole(t)
+	body := `{"input":"hello","redact":[],"maxResultBytes":0,"disableInjectionScan":false}`
+	for _, tc := range []struct {
+		user string
+		role string
+		want int
+	}{
+		{"usr_viewer", "viewer", http.StatusForbidden},
+		{"usr_operator", "operator", http.StatusForbidden},
+		{"usr_admin", "admin", http.StatusOK},
+		{"usr_owner", "owner", http.StatusOK},
+	} {
+		rec := hostedNamespaceRequest(t, mux, key, now, tc.user, tc.role, http.MethodPost, "/api/guardrails/test", body)
+		if rec.Code != tc.want {
+			t.Fatalf("%s (%s) POST /api/guardrails/test = %d, want %d (body: %s)", tc.user, tc.role, rec.Code, tc.want, rec.Body.String())
+		}
+	}
+}

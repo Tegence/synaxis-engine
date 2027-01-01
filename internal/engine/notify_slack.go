@@ -12,8 +12,13 @@ package engine
 // "value" below carries enough to route there.
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strings"
+	"unicode/utf8"
 )
 
 // slackActionValue is the exact JSON the Approve/Deny button's "value"
@@ -21,10 +26,29 @@ import (
 type slackActionValue struct {
 	WorkspaceID string `json:"workspace_id"`
 	ApprovalID  string `json:"approval_id"`
+	Signature   string `json:"sig,omitempty"`
 }
 
-func slackButtonValue(workspaceID, publicApprovalID string) string {
-	b, _ := json.Marshal(slackActionValue{WorkspaceID: workspaceID, ApprovalID: publicApprovalID})
+// slackApprovalSignature binds a button to this workspace and approval with
+// the Engine's own admin credential, which Platform holds sealed per
+// workspace. Slack's request signature only proves the click came through
+// the shared Synaxis Slack app — any tenant that installed it can post a
+// button naming another workspace's approval. Platform's
+// slack_interactions.go recomputes this exact MAC before deciding.
+func slackApprovalSignature(token, workspaceID, publicApprovalID string) string {
+	if token == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(token))
+	mac.Write([]byte("synaxis/slack-approval/v1\n" + workspaceID + "\n" + publicApprovalID))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func slackButtonValue(workspaceID, publicApprovalID, token string) string {
+	b, _ := json.Marshal(slackActionValue{
+		WorkspaceID: workspaceID, ApprovalID: publicApprovalID,
+		Signature: slackApprovalSignature(token, workspaceID, publicApprovalID),
+	})
 	return string(b)
 }
 
@@ -36,17 +60,21 @@ func slackButtonValue(workspaceID, publicApprovalID string) string {
 // consequence line uses a warning-triangle glyph the same way the design's
 // other plain-text surfaces (fireAlert's ⚠️/⏸️/✅) already do.
 func blockKitParkedMessage(g *Gateway, p PendingCall, account string) []any {
-	argsPreview := truncateForSlack(marshalPayload(p.Args), 200)
+	argsPreview := sanitizeSlackCodeBlock(truncateForSlack(marshalPayload(p.Args), 200))
+	safeAccount := escapeSlackMrkdwn(account)
+	safeConnector := escapeSlackMrkdwn(connectorField(p.Connector))
+	safeKind := escapeSlackMrkdwn(p.Kind)
+	safeSummary := escapeSlackMrkdwn(approvalSummary(p.Kind, p.Tool, account))
 	actions := []any{
 		map[string]any{
 			"type": "button", "action_id": "approve", "style": "primary",
 			"text":  map[string]any{"type": "plain_text", "text": "Approve", "emoji": true},
-			"value": slackButtonValue(g.workspaceID, p.ID),
+			"value": slackButtonValue(g.workspaceID, p.ID, g.platformEventsToken),
 		},
 		map[string]any{
 			"type": "button", "action_id": "deny", "style": "danger",
 			"text":  map[string]any{"type": "plain_text", "text": "Deny", "emoji": true},
-			"value": slackButtonValue(g.workspaceID, p.ID),
+			"value": slackButtonValue(g.workspaceID, p.ID, g.platformEventsToken),
 		},
 	}
 	if g.consoleURL != "" {
@@ -63,11 +91,11 @@ func blockKitParkedMessage(g *Gateway, p PendingCall, account string) []any {
 		},
 		map[string]any{
 			"type": "section",
-			"text": map[string]any{"type": "mrkdwn", "text": fmt.Sprintf("%s · %s · %s", account, connectorField(p.Connector), p.Kind)},
+			"text": map[string]any{"type": "mrkdwn", "text": fmt.Sprintf("%s · %s · %s", safeAccount, safeConnector, safeKind)},
 		},
 		map[string]any{
 			"type": "section",
-			"text": map[string]any{"type": "mrkdwn", "text": ":warning: " + approvalSummary(p.Kind, p.Tool, account)},
+			"text": map[string]any{"type": "mrkdwn", "text": ":warning: " + safeSummary},
 		},
 	}
 	if argsPreview != "" {
@@ -88,11 +116,30 @@ func blockKitParkedMessage(g *Gateway, p PendingCall, account string) []any {
 	return blocks
 }
 
-// truncateForSlack keeps a single-line preview short — the design's own
-// spec is "single truncated line", not the full argument payload.
+// escapeSlackMrkdwn neutralizes Slack's special link and mention syntax
+// (&, <, >) so untrusted tool, connection, or endpoint names cannot inject
+// spoofed links or channel mentions (<!channel>).
+func escapeSlackMrkdwn(s string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	return r.Replace(s)
+}
+
+// sanitizeSlackCodeBlock breaks triple-backtick fences and drops NUL bytes so
+// tool arguments cannot escape the preview code block.
+func sanitizeSlackCodeBlock(s string) string {
+	s = strings.ReplaceAll(s, "\x00", "")
+	return strings.ReplaceAll(s, "```", "`\u200b``")
+}
+
+// truncateForSlack keeps a single-line preview short — counting UTF-8 runes so
+// multi-byte characters are never split mid-sequence.
 func truncateForSlack(s string, max int) string {
-	if len(s) <= max {
+	if max <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= max {
 		return s
 	}
-	return s[:max] + "…"
+	runes := []rune(s)
+	return string(runes[:max]) + "…"
 }

@@ -16,18 +16,6 @@ func (c *ConsoleAPI) handleActivation(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	// A hosted Engine has no local-admin fallback. Only the Platform service
-	// actor may request this aggregate, which keeps a browser management
-	// request from becoming a cross-namespace analytics channel.
-	if c.actorVerifier != nil {
-		actor, ok := PlatformActorFromContext(r.Context())
-		if !ok || actor.Role != "service" || actor.UserID != platformServiceActorID {
-			writeJSON(w, http.StatusForbidden, map[string]string{
-				"error": "activation metrics require the Platform service",
-			})
-			return
-		}
-	}
 	count := 0
 	if c.store != nil {
 		count = len(c.store.Accounts())

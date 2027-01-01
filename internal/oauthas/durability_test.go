@@ -129,6 +129,13 @@ func (s *memoryOAuthGrantStore) RevokeAllOAuthGrants(_ context.Context) error {
 	return nil
 }
 
+func (s *memoryOAuthGrantStore) IsHostedConsentReplayUsed(_ context.Context, requestKey string, now time.Time) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	replay, ok := s.replays[requestKey]
+	return ok && now.Before(replay.expiresAt), nil
+}
+
 func (s *memoryOAuthGrantStore) ReserveHostedConsentReplay(_ context.Context, reservationID, approvalKey, requestKey string, expiresAt, now time.Time) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -180,6 +187,7 @@ func (s *memoryOAuthGrantStore) ReleaseHostedConsentReplay(_ context.Context, re
 var _ OAuthGrantStore = (*memoryOAuthGrantStore)(nil)
 var _ OAuthGrantEpochStore = (*memoryOAuthGrantStore)(nil)
 var _ OAuthGrantRenewalStore = (*memoryOAuthGrantStore)(nil)
+var _ OAuthGrantReplayInspectStore = (*memoryOAuthGrantStore)(nil)
 
 type memoryDurableOAuthStore struct {
 	*memoryTokenGenerationStore
@@ -471,5 +479,33 @@ func TestRefreshGrantRenewsOnUseUpToItsMaximumLifetime(t *testing.T) {
 	now = now.Add(refreshTTL)
 	if code := refresh(); code != http.StatusBadRequest {
 		t.Fatalf("refresh %s after its last use = %d, want 400", refreshTTL, code)
+	}
+}
+
+// A grant stored before grants carried an epoch keeps working on its original
+// endpoint, and stops at a rotation even when revoking its stored row failed.
+func TestLegacyRefreshGrantEndsAtRotationWithoutCleanup(t *testing.T) {
+	store := newMemoryDurableOAuthStore()
+	for _, original := range []string{"", "legacy-epoch"} {
+		epochs := map[string]string{"/mcp/team": original}
+		now := time.Date(2026, time.August, 9, 12, 0, 0, 0, time.UTC)
+		server := newDurableOAuthServer(t, store, epochs, &now)
+		const token = "legacy-refresh-token"
+		store.refresh[durableGrantTokenHash(token)] = DurableRefreshGrant{
+			TokenHash: durableGrantTokenHash(token), ClientID: "mcp_legacy", Resource: "/mcp/team",
+			Generation: server.tokenGeneration, ExpiresAt: now.Add(time.Hour),
+		}
+		refresh := func() int {
+			return tokenExchange(server, url.Values{
+				"grant_type": {"refresh_token"}, "refresh_token": {token}, "client_id": {"mcp_legacy"},
+			}).Code
+		}
+		if got := refresh(); got != http.StatusOK {
+			t.Fatalf("epoch %q: legacy refresh before rotation = %d, want 200", original, got)
+		}
+		epochs["/mcp/team"] = FencedEpochPrefix + "rotated"
+		if got := refresh(); got != http.StatusBadRequest {
+			t.Fatalf("epoch %q: legacy refresh after rotation = %d, want 400", original, got)
+		}
 	}
 }

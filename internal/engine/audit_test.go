@@ -1,7 +1,9 @@
 package engine
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"strings"
 	"testing"
 	"time"
@@ -11,10 +13,12 @@ import (
 // Interface conformance: both stores must satisfy the audit facets the
 // gateway/main discover by type assertion.
 var (
-	_ AuditSink   = (*FileStore)(nil)
-	_ AuditSink   = (*PgStore)(nil)
-	_ AuditPurger = (*FileStore)(nil)
-	_ AuditPurger = (*PgStore)(nil)
+	_ AuditSink     = (*FileStore)(nil)
+	_ AuditSink     = (*PgStore)(nil)
+	_ AuditRecorder = (*FileStore)(nil)
+	_ AuditRecorder = (*PgStore)(nil)
+	_ AuditPurger   = (*FileStore)(nil)
+	_ AuditPurger   = (*PgStore)(nil)
 )
 
 // TestRingPayloadListVsDetail is the core flight-recorder contract: payloads
@@ -288,5 +292,57 @@ func TestFileStorePurgeNoop(t *testing.T) {
 	}
 	if list, _ := s.RecentCalls(context.Background(), 5); len(list) != 1 {
 		t.Fatal("no-op purge must not drop ring entries")
+	}
+}
+
+func TestRingRecordCallReturnsDurableIDAndTimestamp(t *testing.T) {
+	s := &FileStore{}
+	saved, err := s.RecordCall(context.Background(), CallRecord{
+		Account: "linear", Tool: "get_issue", OK: true, Ms: 14,
+		Decision:         "replay",
+		Args:             `{"id":"42"}`,
+		Result:           `{"ok":true}`,
+		RedactedPatterns: map[string]int{"tok_[a-z]+": 2},
+		FlaggedSpans:     []string{"transient"},
+	})
+	if err != nil {
+		t.Fatalf("RecordCall: %v", err)
+	}
+	if saved.ID != 1 {
+		t.Fatalf("RecordCall ID = %d, want 1", saved.ID)
+	}
+	if saved.TS.IsZero() {
+		t.Fatal("RecordCall must stamp non-zero TS")
+	}
+	if len(saved.FlaggedSpans) != 0 {
+		t.Fatalf("RecordCall must not persist transient FlaggedSpans: %+v", saved.FlaggedSpans)
+	}
+	d, ok, err := s.CallDetail(context.Background(), saved.ID)
+	if err != nil || !ok {
+		t.Fatalf("CallDetail(%d): ok=%v err=%v", saved.ID, ok, err)
+	}
+	if d.Decision != "replay" || d.RedactedPatterns["tok_[a-z]+"] != 2 || !d.TS.Equal(saved.TS) {
+		t.Fatalf("stored detail mismatch: %+v", d)
+	}
+}
+
+func TestPgStoreDecryptSummaryAuditError(t *testing.T) {
+	c, err := NewCipher(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0xab}, 32)))
+	if err != nil {
+		t.Fatalf("NewCipher: %v", err)
+	}
+	store := &PgStore{cipher: c}
+	sealed, err := store.enc("upstream 500: bad gateway")
+	if err != nil || !strings.HasPrefix(sealed, "enc:v1:") {
+		t.Fatalf("enc failed: %q err=%v", sealed, err)
+	}
+	if got := store.decryptSummaryAuditError(1, sealed); got != "upstream 500: bad gateway" {
+		t.Fatalf("decryptSummaryAuditError(sealed) = %q, want plaintext", got)
+	}
+	if got := store.decryptSummaryAuditError(2, "legacy plaintext error"); got != "legacy plaintext error" {
+		t.Fatalf("decryptSummaryAuditError(legacy) = %q, want passthrough", got)
+	}
+	if got := store.decryptSummaryAuditError(3, "enc:v1:corrupted-ciphertext"); got != undecryptableAuditErrorPlaceholder {
+		t.Fatalf("decryptSummaryAuditError(corrupt) = %q, want %q", got, undecryptableAuditErrorPlaceholder)
 	}
 }

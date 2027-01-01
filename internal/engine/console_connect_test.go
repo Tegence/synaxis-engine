@@ -21,33 +21,28 @@ type fakeConnector struct {
 	startCalled bool
 	authURL     string
 	startErr    error
-	finishErr   error
 	store       *FileStore
 	// memberAccount and memberSubject record the last StartMemberConnect.
 	memberAccount, memberSubject string
 }
 
-func (f *fakeConnector) StartConnect(_ context.Context, _, _, _, _, _ string, sc *StaticCreds) (string, error) {
+func (f *fakeConnector) StartConnect(_ context.Context, _, _, _, _, _, _ string, sc *StaticCreds) (ConnectStartResult, error) {
 	f.startCalled = true
 	f.gotSC = sc
 	f.sawStatic = sc != nil
 	if f.authURL == "" {
 		f.authURL = "https://auth.example.com/authorize?client_id=x&state=y"
 	}
-	return f.authURL, f.startErr
+	return ConnectStartResult{AuthorizeURL: f.authURL}, f.startErr
 }
 
-func (f *fakeConnector) StartMemberConnect(_ context.Context, account Account, subject, _ string) (string, error) {
+func (f *fakeConnector) StartMemberConnect(_ context.Context, account Account, subject, _ string) (ConnectStartResult, error) {
 	f.startCalled = true
 	f.memberAccount, f.memberSubject = account.Name, subject
 	if f.authURL == "" {
 		f.authURL = "https://auth.example.com/authorize?client_id=x&state=member"
 	}
-	return f.authURL, f.startErr
-}
-
-func (f *fakeConnector) FinishConnect(_ context.Context, _, _ string) (string, int, error) {
-	return "", 0, f.finishErr
+	return ConnectStartResult{AuthorizeURL: f.authURL}, f.startErr
 }
 
 // newConnectConsole builds a ConsoleAPI with a fakeConnector injected via the
@@ -319,6 +314,20 @@ func TestConnectSecretNeverInResponse(t *testing.T) {
 	}
 }
 
+// A provider without a sign-in is not an Engine fault, and says so.
+func TestConnectNamesAProviderWithoutSignIn(t *testing.T) {
+	mux, tok, fake := newConnectConsole(t)
+	for want, startErr := range map[string]error{
+		`"code":"provider_sign_in_unavailable"`: fmt.Errorf("discover: %w: connection refused", errProviderSignIn),
+		`{"error":"record pending connect"}`:    errors.New("record pending connect"),
+	} {
+		fake.startErr = startErr
+		if rec := doConnect(t, mux, tok, `{}`); rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("connect = %d %s, want %s", rec.Code, rec.Body.String(), want)
+		}
+	}
+}
+
 // TestConnectUnknownAccount: connecting an account that does not exist → 404.
 func TestConnectUnknownAccount(t *testing.T) {
 	mux, tok, fake := newConnectConsole(t)
@@ -334,16 +343,76 @@ func TestConnectUnknownAccount(t *testing.T) {
 	}
 }
 
-func TestOAuthCallbackExplainsWhenConnectionChangedDuringConsent(t *testing.T) {
-	mux, _, fake := newConnectConsole(t)
-	fake.finishErr = fmt.Errorf("store: %w", ErrConnectAccountMoved)
-	req := httptest.NewRequest(http.MethodGet, "/api/oauth/callback?code=provider-code&state=state", nil)
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
-	if rec.Code != http.StatusFound {
-		t.Fatalf("status = %d; want 302", rec.Code)
+func TestConnectReusesSourceAccountStaticOAuthApp(t *testing.T) {
+	mux, tok, fake := newConnectConsoleForURL(t, "https://drivemcp.googleapis.com/mcp/v1")
+	const secret = "google-secret-must-not-leak"
+	if err := fake.store.Upsert(context.Background(), Account{
+		Name:         "gmail_source",
+		Label:        "Gmail",
+		URL:          gmailMCPURL,
+		AuthMode:     "oauth",
+		ClientID:     "google-client-id",
+		ClientSecret: secret,
+		Scope:        "https://www.googleapis.com/auth/gmail.readonly",
+	}); err != nil {
+		t.Fatalf("seed source account: %v", err)
 	}
-	if got, want := rec.Header().Get("Location"), "http://localhost:3000/?connect=changed"; got != want {
-		t.Fatalf("redirect = %q; want %q", got, want)
+
+	const driveScope = "https://www.googleapis.com/auth/drive.readonly"
+	rec := doConnect(t, mux, tok, `{"clientSourceAccountId":"gmail_source","scope":"`+driveScope+`"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d; want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), secret) {
+		t.Fatalf("response leaked secret: %s", rec.Body.String())
+	}
+	if !fake.sawStatic || fake.gotSC == nil || fake.gotSC.ClientID != "google-client-id" || fake.gotSC.ClientSecret != secret || fake.gotSC.Scope != driveScope {
+		t.Fatalf("StartConnect got static creds = %+v, want reused Gmail credentials with Drive scope", fake.gotSC)
+	}
+	persisted, ok := fake.store.Account("acme")
+	if !ok || persisted.ClientID != "google-client-id" || persisted.ClientSecret != secret || persisted.Scope != driveScope {
+		t.Fatalf("persisted account static OAuth = %+v", persisted)
+	}
+}
+
+// The provider's redirect lands in whichever browser opened the authorize link,
+// so the public callback only hands state and code to the console.
+func TestOAuthCallbackHandsTheResultToTheConsole(t *testing.T) {
+	mux, _, _ := newConnectConsole(t)
+	for query, want := range map[string]string{
+		"?state=s&code=a%26b":                       "http://localhost:3000/oauth/mcp/callback?code=a%26b&state=s",
+		"?state=s&error=secret_reason&code=ignored": "http://localhost:3000/oauth/mcp/callback?error=access_denied&state=s",
+		"?state=s":             "http://localhost:3000/?connect=error",
+		"?code=c":              "http://localhost:3000/?connect=error",
+		"?error=access_denied": "http://localhost:3000/?connect=error",
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/oauth/callback"+query, nil))
+		if got := rec.Header().Get("Location"); rec.Code != http.StatusFound || got != want {
+			t.Errorf("%s = %d %q; want %q", query, rec.Code, got, want)
+		}
+	}
+}
+
+// A hosted Engine's CONSOLE_URL is its workspace's address. The callback page is
+// at the root of the origin; a failed start returns to the workspace itself.
+func TestOAuthCallbackLeavesTheWorkspacePathOfAHostedConsole(t *testing.T) {
+	fs, err := LoadFileStore(filepath.Join(t.TempDir(), "accounts.json"))
+	if err != nil {
+		t.Fatalf("file store: %v", err)
+	}
+	api := NewConsoleAPI(fs, NewGateway(fs, nil), nil, "pw", "test-secret", "https://engine.example", "https://synaxis.example/app/acme", "https://synaxis.example")
+	mux := http.NewServeMux()
+	api.Routes(mux)
+	for query, want := range map[string]string{
+		"?state=s&code=c":              "https://synaxis.example/oauth/mcp/callback?code=c&state=s",
+		"?state=s&error=access_denied": "https://synaxis.example/oauth/mcp/callback?error=access_denied&state=s",
+		"?state=s":                     "https://synaxis.example/app/acme/?connect=error",
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/oauth/callback"+query, nil))
+		if got := rec.Header().Get("Location"); rec.Code != http.StatusFound || got != want {
+			t.Errorf("%s = %d %q; want %q", query, rec.Code, got, want)
+		}
 	}
 }

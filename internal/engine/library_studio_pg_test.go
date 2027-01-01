@@ -290,4 +290,40 @@ func TestPgLibraryStudioDraftsProvenanceMediaAndEvidence(t *testing.T) {
 	if correlations, err := store.LibraryRunCorrelationsForRuns(ctx, []string{newest.ID, humanRun.ID}); err != nil || len(correlations) != 0 {
 		t.Fatalf("correlations for runs=%+v err=%v", correlations, err)
 	}
+
+	// Idempotent artifact-draft replay must still succeed after its cited source
+	// artifact is deleted (matching FileStore), while a fresh request ID fails.
+	replaySource, replaySourceVersion, err := store.CreateLibraryArtifactWithInitialVersion(ctx, LibraryArtifact{Title: "PG replay source", Origin: LibraryArtifactOriginHuman, CreatedBy: actor},
+		LibraryArtifactVersion{Format: LibraryArtifactFormatMarkdown, Body: "# replay source", CreatedBy: actor})
+	if err != nil {
+		t.Fatalf("create replay source artifact: %v", err)
+	}
+	cleanupArtifact(replaySource.ID)
+	replayReq := LibraryPlatformArtifactDraftImport{
+		RequestID: "ardr_pg_replay_" + suffix + "_0123456", Format: LibraryArtifactFormatMarkdown,
+		SourceArtifactID: replaySource.ID, SourceArtifactVersionID: replaySourceVersion.ID, SourceArtifactDigest: replaySourceVersion.Digest,
+		Candidate: LibraryPlatformArtifactDraftCandidate{
+			Title: "PG replay draft", Summary: "survives delete", Content: "# draft", Provider: "kimi-platform", Model: "kimi-k2.7-code",
+			PromptDigest: libraryDigest("replay brief"),
+		},
+	}
+	replayImported, replayed, err := store.ImportPlatformLibraryArtifactDraft(ctx, replayReq, actor)
+	if err != nil || replayed {
+		t.Fatalf("initial replay import draft=%+v replayed=%v err=%v", replayImported, replayed, err)
+	}
+	cleanup = append(cleanup, func() {
+		exec(`DELETE FROM narthex_library_artifact_draft_imports WHERE draft_id=$1`, replayImported.ID)
+		exec(`DELETE FROM narthex_library_artifact_drafts WHERE id=$1`, replayImported.ID)
+	})
+	if found, err := store.DeleteLibraryArtifact(ctx, replaySource.ID); err != nil || !found {
+		t.Fatalf("delete replay source artifact found=%v err=%v", found, err)
+	}
+	if replayedDraft, replayed, err := store.ImportPlatformLibraryArtifactDraft(ctx, replayReq, actor); err != nil || !replayed || replayedDraft.ID != replayImported.ID {
+		t.Fatalf("replay after source delete draft=%+v replayed=%v err=%v", replayedDraft, replayed, err)
+	}
+	freshReq := replayReq
+	freshReq.RequestID = "ardr_pg_fresh_" + suffix + "_01234567"
+	if _, _, err := store.ImportPlatformLibraryArtifactDraft(ctx, freshReq, actor); !errors.Is(err, ErrLibraryArtifactNotFound) {
+		t.Fatalf("fresh import after source delete err=%v, want ErrLibraryArtifactNotFound", err)
+	}
 }

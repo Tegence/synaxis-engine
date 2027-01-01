@@ -3,7 +3,10 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func (s *FileStore) BrowserSignIns(ctx context.Context) ([]BrowserSignIn, error) {
@@ -118,7 +121,10 @@ func (s *FileStore) CommitBrowserSignIn(ctx context.Context, id string, revision
 				*accounts = append(*accounts, &record)
 			}
 			f.State, f.AccountID, f.AccountRevision = "saved", record.ID, record.Revision
-			f, _ = prepareBrowserFlow(f, revision)
+			f, err = prepareBrowserFlow(f, revision)
+			if err != nil {
+				return LinkedAccountRecord{}, err
+			}
 			*flows = slices.Clone(beforeFlows)
 			(*flows)[i] = f
 			if err = s.saveLocked(); err != nil {
@@ -245,6 +251,9 @@ func (s *PgStore) CommitBrowserSignIn(ctx context.Context, id string, revision i
 	var storedRevision int64
 	var website bool
 	if err := s.pool.QueryRow(ctx, `SELECT owner_subject,revision,payload,false AS website FROM narthex_browser_sign_ins WHERE id=$1 UNION ALL SELECT owner_subject,revision,payload,true AS website FROM narthex_website_sign_ins WHERE id=$1`, id).Scan(&owner, &storedRevision, &raw, &website); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return LinkedAccountRecord{}, errBrowserRevision
+		}
 		return LinkedAccountRecord{}, err
 	}
 	f, err := s.decodeBrowserFlow(raw, id, owner, storedRevision)
@@ -267,6 +276,9 @@ func (s *PgStore) CommitBrowserSignIn(ctx context.Context, id string, revision i
 		return LinkedAccountRecord{}, err
 	}
 	if err = tx.QueryRow(ctx, `SELECT owner_subject,revision,payload FROM narthex_browser_sign_ins WHERE id=$1 FOR UPDATE`, id).Scan(&owner, &storedRevision, &raw); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return LinkedAccountRecord{}, errBrowserRevision
+		}
 		return LinkedAccountRecord{}, err
 	}
 	f, err = s.decodeBrowserFlow(raw, id, owner, storedRevision)
@@ -310,7 +322,11 @@ func (s *PgStore) CommitBrowserSignIn(ctx context.Context, id string, revision i
 	if f.AccountID == "" {
 		_, err = tx.Exec(ctx, `INSERT INTO narthex_linked_accounts(id,connection_name,incarnation_id,owner_subject,payload) VALUES($1,$2,$3,$4,$5)`, record.ID, parent.Name, parent.IncarnationID, f.OwnerSubject, payload)
 	} else {
-		_, err = tx.Exec(ctx, `UPDATE narthex_linked_accounts SET payload=$2 WHERE id=$1`, record.ID, payload)
+		tag, execErr := tx.Exec(ctx, `UPDATE narthex_linked_accounts SET payload=$2 WHERE id=$1 AND connection_name=$3 AND incarnation_id=$4 AND owner_subject=$5`, record.ID, payload, parent.Name, parent.IncarnationID, f.OwnerSubject)
+		err = execErr
+		if err == nil && tag.RowsAffected() != 1 {
+			err = ErrLinkedAccountNotFound
+		}
 	}
 	if err != nil {
 		return record, err
@@ -318,7 +334,10 @@ func (s *PgStore) CommitBrowserSignIn(ctx context.Context, id string, revision i
 	f.State = "saved"
 	f.AccountID = record.ID
 	f.AccountRevision = record.Revision
-	f, _ = prepareBrowserFlow(f, revision)
+	f, err = prepareBrowserFlow(f, revision)
+	if err != nil {
+		return record, err
+	}
 	payload, err = s.encodeBrowserFlow(f)
 	if err != nil {
 		return record, err

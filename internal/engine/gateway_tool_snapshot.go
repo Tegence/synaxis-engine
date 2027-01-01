@@ -20,12 +20,14 @@ import (
 // re-aggregates the account, which replaces the snapshot. Upstream
 // notifications/tools/list_changed cannot invalidate it: upstream connections
 // are dialed per call (Upstream.withConn) and never stay open to receive one.
-// POST /api/servers/{id}/tools/refresh re-aggregates on request instead.
+// POST /api/servers/{id}/tools/refresh re-aggregates on request, and a health
+// probe that lists something different does too (noticeToolChanges).
 type toolSnapshot struct {
 	incarnationID string
 	revision      int64
 	url           string
 	tools         []mcp.Tool
+	storedAt      time.Time
 }
 
 func newToolSnapshot(a Account, tools []mcp.Tool) toolSnapshot {
@@ -47,7 +49,9 @@ func (g *Gateway) storeToolSnapshotLocked(a Account, tools []mcp.Tool) {
 	if g.toolSnapshots == nil {
 		g.toolSnapshots = map[string]toolSnapshot{}
 	}
-	g.toolSnapshots[a.Name] = newToolSnapshot(a, tools)
+	s := newToolSnapshot(a, tools)
+	s.storedAt = time.Now()
+	g.toolSnapshots[a.Name] = s
 }
 
 // rebindToolSnapshotLocked carries a snapshot across an ownership-only move,

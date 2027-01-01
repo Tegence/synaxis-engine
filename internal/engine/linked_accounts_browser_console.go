@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -363,6 +364,11 @@ func (c *ConsoleAPI) browserSignInHandler(wire consoleWire, operation string) ht
 			if err != nil {
 				failError(err)
 				return
+			}
+			if f.AccountID != "" {
+				revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+				defer cancel()
+				s.revokeBrowserRuns(revokeCtx, actor.UserID, record.ID, "", "", "browser account was reconnected")
 			}
 			writeJSON(w, 200, linkedAccountDTO(record, current))
 		default:

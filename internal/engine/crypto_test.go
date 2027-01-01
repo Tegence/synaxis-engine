@@ -40,11 +40,24 @@ func TestCipherEncryptDecryptRoundTrip(t *testing.T) {
 		t.Fatalf("legacy Decrypt = %q, %v", legacy, err)
 	}
 
-	// Re-applying a configured cipher to a value it already authenticated is
-	// migration-safe and does not produce needless new ciphertext.
-	again, err := cipher.Encrypt(ciphertext)
+	// Encrypt always seals: text that merely looks like ciphertext is user
+	// data, and preserving it would make any read-back field a decryption
+	// oracle for stolen ciphertext.
+	sealed, err := cipher.Encrypt(ciphertext)
+	if err != nil || sealed == ciphertext {
+		t.Fatalf("Encrypt preserved caller-supplied ciphertext: %q, %v", sealed, err)
+	}
+	if roundTrip, err := cipher.Decrypt(sealed); err != nil || roundTrip != ciphertext {
+		t.Fatalf("sealed look-alike must read back verbatim, got %q, %v", roundTrip, err)
+	}
+	// Migrations use EnsureEncrypted, which keeps a value this key already
+	// authenticates and does not produce needless new ciphertext.
+	again, err := cipher.EnsureEncrypted(ciphertext)
 	if err != nil || again != ciphertext {
-		t.Fatalf("idempotent Encrypt = %q, %v", again, err)
+		t.Fatalf("idempotent EnsureEncrypted = %q, %v", again, err)
+	}
+	if _, err := cipher.EnsureEncrypted(encPrefix + "not-base64"); !errors.Is(err, ErrInvalidCiphertext) {
+		t.Fatalf("EnsureEncrypted malformed ciphertext error = %v", err)
 	}
 }
 
@@ -62,9 +75,9 @@ func TestCipherEncryptDecryptBytesRoundTrip(t *testing.T) {
 	if err != nil || !bytes.Equal(decoded, plain) {
 		t.Fatalf("DecryptBytes = %x, %v; want %x", decoded, err, plain)
 	}
-	again, err := cipher.EncryptBytes(ciphertext)
+	again, err := cipher.EnsureEncryptedBytes(ciphertext)
 	if err != nil || !bytes.Equal(again, ciphertext) {
-		t.Fatalf("idempotent EncryptBytes = %x, %v", again, err)
+		t.Fatalf("idempotent EnsureEncryptedBytes = %x, %v", again, err)
 	}
 	var absent *Cipher
 	if _, err := absent.DecryptBytes(ciphertext); !errors.Is(err, ErrCipherUnavailable) {
@@ -130,4 +143,27 @@ type failingEntropyReader struct{}
 
 func (failingEntropyReader) Read([]byte) (int, error) {
 	return 0, errors.New("entropy unavailable")
+}
+
+// Skill files are caller-supplied bytes that can be downloaded again, so bytes
+// that look sealed must be sealed again rather than read back decrypted.
+func TestCipherBytesAlwaysSealsCallerInput(t *testing.T) {
+	cipher := testCipher(t, 7)
+	stolen, err := cipher.EncryptBytes([]byte("another account's secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := cipher.EncryptBytes(stolen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if back, err := cipher.DecryptBytes(sealed); err != nil || !bytes.Equal(back, stolen) {
+		t.Fatalf("look-alike bytes must read back verbatim, got %q, %v", back, err)
+	}
+	if again, err := cipher.EnsureEncryptedBytes(stolen); err != nil || !bytes.Equal(again, stolen) {
+		t.Fatalf("migration must keep sealed bytes unchanged: %v", err)
+	}
+	if _, err := cipher.EnsureEncryptedBytes(append(append([]byte(nil), encBytesPrefix...), 1)); !errors.Is(err, ErrInvalidCiphertext) {
+		t.Fatalf("malformed sealed bytes error = %v", err)
+	}
 }

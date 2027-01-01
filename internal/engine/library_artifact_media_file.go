@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -244,6 +245,9 @@ func (s *FileStore) CreateLibraryHumanImageArtifactVersion(_ context.Context, re
 	latest := s.latestLibraryArtifactVersionLocked(request.ArtifactID)
 	if latest == nil {
 		return LibraryArtifactVersion{}, ErrLibraryArtifactVersionNotFound
+	}
+	if expected := strings.TrimSpace(request.ExpectedLatestVersionID); expected != "" && latest.ID != expected {
+		return LibraryArtifactVersion{}, ErrLibraryArtifactVersionConflict
 	}
 	if latest.Format != LibraryArtifactFormatImage {
 		return LibraryArtifactVersion{}, ErrLibraryArtifactFormatMismatch

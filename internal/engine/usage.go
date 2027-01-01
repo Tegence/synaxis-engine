@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -198,6 +199,18 @@ func usageError(code, message string) *UsageError {
 	return &UsageError{Code: code, Message: message}
 }
 
+// usageExhausted refuses a call because the period's allowance is used up. A
+// person reads it in their own AI app, so it says until when, and who can
+// change that. A trial does not reset.
+func usageExhausted(code, allowance string, grant UsageGrant) *UsageError {
+	until := " until " + grant.PeriodEnd.UTC().Format("January 2, 2006 at 15:04 UTC")
+	if grant.Status == "trialing" {
+		until = " for the trial"
+	}
+	return usageError(code, "The workspace has used its "+allowance+" allowance"+until+
+		", so its connected tools have stopped. A workspace owner can choose a larger plan in Billing.")
+}
+
 // UsageAmounts is the sanitized API shape for consumed and remaining quota.
 type UsageAmounts struct {
 	Calls          int64 `json:"calls"`
@@ -234,7 +247,21 @@ type UsageGate struct {
 	identity  UsageIdentity
 	publicKey ed25519.PublicKey
 	now       func() time.Time
+	// sleep waits between two admissions and reports false when ctx ended
+	// first. waiting counts the calls that do; see Admit.
+	sleep   func(context.Context, time.Duration) bool
+	waiting atomic.Int64
 }
+
+const (
+	// maxUsageAdmissionWait is how long a call waits for a free slot or for
+	// the rate limit before it is refused. It leaves the 60 seconds that MCP
+	// clients commonly allow mostly to the call itself.
+	maxUsageAdmissionWait = 20 * time.Second
+	// maxUsageAdmissionWaiters bounds the calls that wait at once, so a client
+	// that floods the Engine is refused at once instead of piling up.
+	maxUsageAdmissionWaiters = 20
+)
 
 func NewUsageGate(
 	ctx context.Context,
@@ -264,6 +291,7 @@ func NewUsageGate(
 		},
 		publicKey: key,
 		now:       time.Now,
+		sleep:     sleepUsageAdmission,
 	}
 	if _, err := store.RecoverUsageReservations(ctx, g.identity, g.now()); err != nil {
 		return nil, fmt.Errorf("recover usage reservations: %w", err)
@@ -349,19 +377,52 @@ func ceilMilliseconds(ms int64) int64 {
 	return seconds
 }
 
+// Admit reserves one call. A call that only came too soon, because the rate
+// limit was reached or other calls are still running, waits for its turn: an
+// agent that calls several tools at once would otherwise see them fail. A used
+// allowance does not come back in time, so that is refused at once.
 func (g *UsageGate) Admit(ctx context.Context, meta UsageCallMeta) (UsageReservation, error) {
-	reservation, err := g.store.AdmitUsage(ctx, g.identity, g.now(), meta)
-	if err == nil {
-		return reservation, nil
+	left := maxUsageAdmissionWait
+	waiting := false
+	for {
+		reservation, err := g.store.AdmitUsage(ctx, g.identity, g.now(), meta)
+		if err == nil {
+			return reservation, nil
+		}
+		var denied *UsageError
+		if !errors.As(err, &denied) {
+			return UsageReservation{}, usageError(
+				"usage_meter_unavailable",
+				"Hosted usage could not be verified. Try again shortly.",
+			)
+		}
+		pause := time.Duration(denied.RetryAfterSeconds) * time.Second
+		if pause <= 0 || pause > left {
+			return UsageReservation{}, denied
+		}
+		if !waiting {
+			waiting = true
+			defer g.waiting.Add(-1)
+			if g.waiting.Add(1) > maxUsageAdmissionWaiters {
+				return UsageReservation{}, denied
+			}
+		}
+		if !g.sleep(ctx, pause) {
+			return UsageReservation{}, denied
+		}
+		left -= pause
 	}
-	var denied *UsageError
-	if errors.As(err, &denied) {
-		return UsageReservation{}, denied
+}
+
+func sleepUsageAdmission(ctx context.Context, pause time.Duration) bool {
+	timer := time.NewTimer(pause)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
-	return UsageReservation{}, usageError(
-		"usage_meter_unavailable",
-		"Hosted usage could not be verified. Try again shortly.",
-	)
 }
 
 func (g *UsageGate) Settle(

@@ -249,6 +249,15 @@ func TestPgStoreOAuthGrantStateSurvivesRestartAndConsumesCodesOnce(t *testing.T)
 	if err != nil || !reserved {
 		t.Fatalf("ReserveHostedConsentReplay = %v, %v", reserved, err)
 	}
+	if used, err := second.IsHostedConsentReplayUsed(ctx, "request:pg-opaque-request-hash-0001", now); err != nil || !used {
+		t.Fatalf("IsHostedConsentReplayUsed(reserved) = %v, %v; want true", used, err)
+	}
+	if used, err := second.IsHostedConsentReplayUsed(ctx, "request:pg-unused-request-hash-0001", now); err != nil || used {
+		t.Fatalf("IsHostedConsentReplayUsed(unused) = %v, %v; want false", used, err)
+	}
+	if used, err := second.IsHostedConsentReplayUsed(ctx, "request:pg-opaque-request-hash-0001", now.Add(time.Minute)); err != nil || used {
+		t.Fatalf("IsHostedConsentReplayUsed(expired) = %v, %v; want false", used, err)
+	}
 	if reserved, err := second.ReserveHostedConsentReplay(
 		ctx,
 		"pg-second-reservation-opaque-id",
@@ -500,6 +509,64 @@ func TestPgStoreAccountPolicyCASRejectsMovedSnapshot(t *testing.T) {
 	}
 }
 
+func TestPgStoreUpdateAccountPolicyRejectsPersonalMemberCredentials(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set TEST_DATABASE_URL to run the Postgres integration test")
+	}
+	ctx := context.Background()
+	store, err := NewPgStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("NewPgStore: %v", err)
+	}
+	defer store.Close()
+
+	suffix := newPgFixtureSuffix()
+	accountName := "pg_personal_mc_" + suffix
+	var personal ConnectionNamespace
+	defer func() {
+		_, _ = store.pool.Exec(ctx, `DELETE FROM narthex_accounts WHERE name=$1`, accountName)
+		if personal.ID != "" {
+			_, _ = store.pool.Exec(ctx, `DELETE FROM narthex_connection_namespaces WHERE id=$1`, personal.ID)
+		}
+	}()
+
+	personal, err = store.CreateConnectionNamespace(ctx, ConnectionNamespace{
+		Label:        "PG personal mc " + suffix,
+		OwnerSubject: "usr_alice",
+	})
+	if err != nil {
+		t.Fatalf("create personal namespace: %v", err)
+	}
+	if err := store.Create(ctx, Account{
+		Name:                  accountName,
+		Label:                 "Personal account",
+		Group:                 personal.Label,
+		URL:                   "https://pg-personal-mc.example/mcp",
+		AuthMode:              "token",
+		BearerToken:           "secret",
+		ConnectionNamespaceID: personal.ID,
+		ConnectionScope:       ConnectionScopePersonal,
+		OwnerSubject:          "usr_alice",
+	}); err != nil {
+		t.Fatalf("create personal account: %v", err)
+	}
+	before, ok := store.Account(accountName)
+	if !ok {
+		t.Fatal("created personal account missing")
+	}
+	on := true
+	if _, err := store.UpdateAccountPolicy(ctx, before.Name, accountPolicyPrecondition(before), AccountPolicyMutation{
+		MemberCredentials: &on,
+	}); !errors.Is(err, ErrInvalidConnectionScope) {
+		t.Fatalf("PgStore UpdateAccountPolicy personal+memberCredentials = %v, want ErrInvalidConnectionScope", err)
+	}
+	after, ok := store.Account(accountName)
+	if !ok || after.MemberCredentials || after.Revision != before.Revision {
+		t.Fatalf("rejected policy write mutated personal account: before=%+v after=%+v", before, after)
+	}
+}
+
 func TestPgStoreOAuthCompletionRejectsDeletedAndRecreatedAccount(t *testing.T) {
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
@@ -553,7 +620,7 @@ func TestPgStoreOAuthCompletionRejectsDeletedAndRecreatedAccount(t *testing.T) {
 	if err := store.Delete(ctx, accountName, first.IncarnationID, first.Revision); !errors.Is(err, ErrAccountIncarnation) {
 		t.Fatalf("stale Delete = %v, want ErrAccountIncarnation", err)
 	}
-	if _, err := store.SetBearerToken(ctx, accountName, first.IncarnationID, "stale-bearer", replacement.Revision); !errors.Is(err, ErrAccountIncarnation) {
+	if _, err := store.SetBearerToken(ctx, accountName, first.IncarnationID, "stale-bearer", "usr_test", replacement.Revision); !errors.Is(err, ErrAccountIncarnation) {
 		t.Fatalf("stale SetBearerToken = %v, want ErrAccountIncarnation", err)
 	}
 	if _, err := store.MoveAccountToConnectionNamespace(ctx, accountName, first.IncarnationID, AccountConnectionAssignment{
@@ -1054,6 +1121,20 @@ func TestPgStoreConnectorCRUD(t *testing.T) {
 	if err := s.UpsertConnector(ctx, vc); err != nil {
 		t.Fatalf("UpsertConnector (update): %v", err)
 	}
+	beforeNoOp, ok := s.VirtualConnector(ctx, "pgconn")
+	if !ok {
+		t.Fatal("connector missing before no-op upsert")
+	}
+	if err := s.UpsertConnector(ctx, beforeNoOp); err != nil {
+		t.Fatalf("UpsertConnector (no-op): %v", err)
+	}
+	afterNoOp, ok := s.VirtualConnector(ctx, "pgconn")
+	if !ok {
+		t.Fatal("connector missing after no-op upsert")
+	}
+	if afterNoOp.Revision != beforeNoOp.Revision {
+		t.Fatalf("no-op UpsertConnector bumped revision: got %d, want %d", afterNoOp.Revision, beforeNoOp.Revision)
+	}
 	s2, err := NewPgStore(ctx, dsn)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
@@ -1235,6 +1316,88 @@ func TestPgStoreConnectorGuardrails(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("Connectors() missing pgguard")
+	}
+}
+
+// TestPgStoreConnectorCASAndTokenRotation exercises atomic CreateConnector,
+// CAS UpdateConnector (including non-resurrection after delete),
+// RotateConnectorTokens, DeleteConnectorChecked, and RotateNamespaceTokens on
+// Postgres.
+func TestPgStoreConnectorCASAndTokenRotation(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set TEST_DATABASE_URL to run the Postgres integration test")
+	}
+	ctx := context.Background()
+	s, err := NewPgStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("NewPgStore: %v", err)
+	}
+	defer s.Close()
+	cSlug := "pgcas" + newPgFixtureSuffix()[:10]
+	nSlug := "pgrot" + newPgFixtureSuffix()[:10]
+	defer s.pool.Exec(ctx, `DELETE FROM narthex_connectors WHERE slug=$1`, cSlug)
+	defer s.pool.Exec(ctx, `DELETE FROM narthex_namespaces WHERE slug=$1`, nSlug)
+
+	created, err := s.CreateConnector(ctx, VirtualConnector{
+		Slug:  cSlug,
+		Label: "PG CAS",
+		Epoch: "gen-1",
+		Tools: map[string][]string{"acct1": {"list"}},
+	})
+	if err != nil {
+		t.Fatalf("CreateConnector: %v", err)
+	}
+	if created.Revision != 1 || created.Epoch != "gen-1" {
+		t.Fatalf("created = %+v, want revision 1 / epoch gen-1", created)
+	}
+	if _, err := s.CreateConnector(ctx, VirtualConnector{Slug: cSlug, Label: "Dup", Epoch: "gen-2"}); !errors.Is(err, ErrConnectorExists) {
+		t.Fatalf("duplicate CreateConnector = %v, want ErrConnectorExists", err)
+	}
+
+	pre := ConnectorPrecondition{Generation: created.Epoch, Revision: created.Revision}
+	updated, err := s.UpdateConnector(ctx, VirtualConnector{
+		Slug:  cSlug,
+		Label: "PG CAS v2",
+		Tools: map[string][]string{"acct1": {"list", "get"}},
+	}, &pre)
+	if err != nil {
+		t.Fatalf("UpdateConnector: %v", err)
+	}
+	if updated.Revision != 2 || updated.Epoch != "gen-1" {
+		t.Fatalf("updated = %+v, want revision 2 / epoch gen-1", updated)
+	}
+	if _, err := s.UpdateConnector(ctx, VirtualConnector{Slug: cSlug, Label: "Stale"}, &pre); !errors.Is(err, ErrConnectorRevision) {
+		t.Fatalf("stale UpdateConnector = %v, want ErrConnectorRevision", err)
+	}
+
+	rotated, retiring, err := s.RotateConnectorTokens(ctx, cSlug, ConnectorPrecondition{Generation: updated.Epoch, Revision: updated.Revision}, "gen-2")
+	if err != nil {
+		t.Fatalf("RotateConnectorTokens: %v", err)
+	}
+	if retiring != "gen-1" || rotated.Epoch != "gen-2" || rotated.Revision != 3 {
+		t.Fatalf("rotated = (%+v, %q), want epoch gen-2 / rev 3 / retiring gen-1", rotated, retiring)
+	}
+	if _, err := s.DeleteConnectorChecked(ctx, cSlug, ConnectorPrecondition{Generation: "gen-1", Revision: 3}); !errors.Is(err, ErrEndpointGeneration) {
+		t.Fatalf("stale-generation DeleteConnectorChecked = %v, want ErrEndpointGeneration", err)
+	}
+	deletedEpoch, err := s.DeleteConnectorChecked(ctx, cSlug, ConnectorPrecondition{Generation: "gen-2", Revision: 3})
+	if err != nil || deletedEpoch != "gen-2" {
+		t.Fatalf("DeleteConnectorChecked = (%q, %v), want (gen-2, nil)", deletedEpoch, err)
+	}
+	if _, err := s.UpdateConnector(ctx, VirtualConnector{Slug: cSlug, Label: "Ghost", Epoch: "gen-1"}, nil); !errors.Is(err, ErrConnectorNotFound) {
+		t.Fatalf("UpdateConnector after delete = %v, want ErrConnectorNotFound", err)
+	}
+
+	if err := s.CreateNamespace(ctx, Namespace{Slug: nSlug, Label: "PG Bundle", Epoch: "ng-1", Revision: 1}); err != nil {
+		t.Fatalf("CreateNamespace: %v", err)
+	}
+	rotNS, retiringNS, err := s.RotateNamespaceTokens(ctx, nSlug, NamespacePrecondition{Generation: "ng-1", Revision: 1}, "ng-2")
+	if err != nil {
+		t.Fatalf("RotateNamespaceTokens: %v", err)
+	}
+	if retiringNS != "ng-1" || rotNS.Epoch != "ng-2" || rotNS.Revision != 2 {
+		t.Fatalf("RotateNamespaceTokens = (%+v, %q), want ng-2 / rev 2 / retiring ng-1", rotNS, retiringNS)
 	}
 }
 
@@ -1630,10 +1793,11 @@ type fakePendingRow struct {
 	privateOwner  string
 	toolHints     string
 	approvalRef   string
+	retryBy       string
 }
 
 func (f fakePendingRow) Scan(dest ...any) error {
-	if len(dest) != 19 {
+	if len(dest) != 26 {
 		return errors.New("fake pending row column count mismatch")
 	}
 	*dest[0].(*string) = f.id
@@ -1655,6 +1819,7 @@ func (f fakePendingRow) Scan(dest ...any) error {
 	*dest[16].(*string) = f.privateOwner
 	*dest[17].(*string) = f.toolHints
 	*dest[18].(*string) = f.approvalRef
+	*dest[22].(*string) = f.retryBy // the other retry columns keep their defaults
 	return nil
 }
 
@@ -1677,12 +1842,12 @@ func TestScanPendingCallDecryptsDecisionMetadata(t *testing.T) {
 		incarnation: "inc-1", revision: 3, namespace: "ns-1",
 		tool: "save", args: `{}`, status: ApprovalApproved,
 		expires: decided.Add(time.Minute), decidedAt: &decided,
-		decidedBy: encActor, note: encNote, approvalRef: "ref",
+		decidedBy: encActor, note: encNote, approvalRef: "ref", retryBy: encActor,
 	})
 	if err != nil {
 		t.Fatalf("scanPendingCall encrypted: %v", err)
 	}
-	if p.ApprovalRef != "ref" || p.DecidedBy != "platform:admin@example.com" || p.DecisionNote != "approved while investigating token=secret-note" {
+	if p.ApprovalRef != "ref" || p.Retry.ApprovedBy != "platform:admin@example.com" || p.DecidedBy != "platform:admin@example.com" || p.DecisionNote != "approved while investigating token=secret-note" {
 		t.Fatalf("decision metadata mismatch: %+v", p)
 	}
 
@@ -2331,6 +2496,87 @@ func TestPgStoreRecentCallsThenRecentCallsBeforeTraversalIsGapFreeAndDupeFree(t 
 	}
 }
 
+func TestPgStoreRecentCallsBeforeDecryptsAuditErrorAndRecordCallPersists(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set TEST_DATABASE_URL to run the Postgres integration test")
+	}
+	ctx := context.Background()
+	s, err := NewPgStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("NewPgStore: %v", err)
+	}
+	defer s.Close()
+	c, err := NewCipher("AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=")
+	if err != nil {
+		t.Fatalf("NewCipher: %v", err)
+	}
+	s.SetCipher(c)
+	account := "fr-decrypt-page-" + newPgFixtureSuffix()
+	defer s.pool.Exec(ctx, `DELETE FROM tool_calls WHERE account=$1`, account)
+
+	base := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+	older, err := s.RecordCall(ctx, CallRecord{
+		TS: base, Account: account, Tool: "save_issue", OK: false, Ms: 21,
+		Error: "upstream 401 token expired", Args: `{"id":"1"}`, Decision: "replay",
+	})
+	if err != nil {
+		t.Fatalf("RecordCall older: %v", err)
+	}
+	if older.ID <= 0 || older.TS.IsZero() {
+		t.Fatalf("RecordCall must return durable ID and TS: %+v", older)
+	}
+	var rawErr string
+	if err := s.pool.QueryRow(ctx, `SELECT error FROM tool_calls WHERE id=$1`, older.ID).Scan(&rawErr); err != nil {
+		t.Fatalf("read raw error: %v", err)
+	}
+	if !strings.HasPrefix(rawErr, "enc:v1:") {
+		t.Fatalf("tool_calls.error not encrypted at rest: %q", rawErr)
+	}
+
+	newer, err := s.RecordCall(ctx, CallRecord{
+		TS: base.Add(time.Second), Account: account, Tool: "get_issue", OK: true, Ms: 8,
+		Args: `{"id":"2"}`, Result: `{"ok":true}`,
+	})
+	if err != nil {
+		t.Fatalf("RecordCall newer: %v", err)
+	}
+	// Seed a corrupt ciphertext error older still to verify RecentCallsBefore
+	// substitutes the safe placeholder instead of leaking ciphertext.
+	var corruptID int64
+	if err := s.pool.QueryRow(ctx,
+		`INSERT INTO tool_calls (ts,account,tool,ok,ms,error) VALUES ($1,$2,'bad_row',false,5,'enc:v1:not-valid-ciphertext') RETURNING id`,
+		base.Add(-time.Second), account,
+	).Scan(&corruptID); err != nil {
+		t.Fatalf("seed corrupt error row: %v", err)
+	}
+
+	page, err := s.RecentCallsBefore(ctx, newer.TS, newer.ID, 10)
+	if err != nil {
+		t.Fatalf("RecentCallsBefore: %v", err)
+	}
+	byID := map[int64]CallRecord{}
+	for _, row := range page {
+		if row.Account == account {
+			byID[row.ID] = row
+		}
+	}
+	gotOlder, ok := byID[older.ID]
+	if !ok {
+		t.Fatalf("older row %d missing from RecentCallsBefore", older.ID)
+	}
+	if gotOlder.Error != "upstream 401 token expired" {
+		t.Fatalf("RecentCallsBefore failed to decrypt error: got %q", gotOlder.Error)
+	}
+	gotCorrupt, ok := byID[corruptID]
+	if !ok {
+		t.Fatalf("corrupt row %d dropped by RecentCallsBefore", corruptID)
+	}
+	if gotCorrupt.Error != undecryptableAuditErrorPlaceholder {
+		t.Fatalf("corrupt row error = %q, want %q", gotCorrupt.Error, undecryptableAuditErrorPlaceholder)
+	}
+}
+
 func TestPgStoreRefreshGrantRenewal(t *testing.T) {
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
@@ -2433,5 +2679,109 @@ func TestPgStoreEncryptExistingWrongKeyFailsClosedAndSkipsAlreadyEncrypted(t *te
 	s.SetCipher(testCipher(t, 18))
 	if err := s.EncryptExisting(ctx); !errors.Is(err, ErrInvalidCiphertext) {
 		t.Fatalf("EncryptExisting (wrong key) error = %v, want ErrInvalidCiphertext", err)
+	}
+}
+
+func TestPgStoreOAuthClientSwitchAndBearerTokenPurgeMemberCredentials(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set TEST_DATABASE_URL to run the Postgres integration test")
+	}
+	ctx := context.Background()
+	s, err := NewPgStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("NewPgStore: %v", err)
+	}
+	defer s.Close()
+
+	suffix := newPgFixtureSuffix()
+	acctName := "pg-oauth-purge-" + suffix
+	delegatedName := "pg-delegated-keep-" + suffix
+	defer s.pool.Exec(ctx, `DELETE FROM narthex_accounts WHERE name IN ($1,$2)`, acctName, delegatedName)
+
+	if err := s.Create(ctx, Account{
+		Name: acctName, URL: "https://gmailmcp.googleapis.com/mcp/v1", AuthMode: "oauth",
+		ClientID: "cid-a", ClientSecret: "sec-a", Scope: "https://www.googleapis.com/auth/gmail.readonly",
+		AccessToken: "at-a", RefreshToken: "rt-a", MemberCredentials: true,
+	}); err != nil {
+		t.Fatalf("Create oauth account: %v", err)
+	}
+	acct, _ := s.Account(acctName)
+	seedMember := func(tok string) {
+		t.Helper()
+		if err := s.PutMemberCredential(ctx, MemberCredential{
+			Account: acct.Name, IncarnationID: acct.IncarnationID, Subject: "usr_member",
+			AccessToken: tok, RefreshToken: "rt-" + tok, UpdatedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatalf("PutMemberCredential: %v", err)
+		}
+	}
+
+	// Same-client scope update keeps member credentials.
+	seedMember("keep-me")
+	if _, err := s.SaveStaticOAuthConfig(ctx, acct.Name, oauthCompletionPreconditionForAccount(acct), StaticOAuthConfig{
+		ClientID: "cid-a", ClientSecret: "sec-a", Scope: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send",
+	}); err != nil {
+		t.Fatalf("same-client SaveStaticOAuthConfig: %v", err)
+	}
+	if _, found, err := s.MemberCredential(ctx, acct.Name, "usr_member"); err != nil || !found {
+		t.Fatalf("same-client SaveStaticOAuthConfig purged member credential: found=%v err=%v", found, err)
+	}
+
+	// Switching client in SaveStaticOAuthConfig purges member credentials.
+	if _, err := s.SaveStaticOAuthConfig(ctx, acct.Name, oauthCompletionPreconditionForAccount(acct), StaticOAuthConfig{
+		ClientID: "cid-b", ClientSecret: "sec-b", Scope: "https://www.googleapis.com/auth/gmail.readonly",
+	}); err != nil {
+		t.Fatalf("switch SaveStaticOAuthConfig: %v", err)
+	}
+	if _, found, err := s.MemberCredential(ctx, acct.Name, "usr_member"); err != nil || found {
+		t.Fatalf("switch SaveStaticOAuthConfig kept member credential: found=%v err=%v", found, err)
+	}
+
+	// Switching client in CompleteOAuth purges member credentials.
+	seedMember("purge-on-complete")
+	acct, _ = s.Account(acctName)
+	if _, err := s.CompleteOAuth(ctx, oauthCompletionPreconditionForAccount(acct), Account{
+		Name: acct.Name, ClientID: "cid-c", ClientSecret: "", AccessToken: "at-c", RefreshToken: "rt-c",
+		Scope: "https://www.googleapis.com/auth/gmail.readonly",
+	}); err != nil {
+		t.Fatalf("switch CompleteOAuth: %v", err)
+	}
+	if _, found, err := s.MemberCredential(ctx, acct.Name, "usr_member"); err != nil || found {
+		t.Fatalf("switch CompleteOAuth kept member credential: found=%v err=%v", found, err)
+	}
+
+	// OAuth -> Bearer token clears OAuth columns and purges member credentials.
+	seedMember("purge-on-token")
+	acct, _ = s.Account(acctName)
+	afterTok, err := s.SetBearerToken(ctx, acct.Name, acct.IncarnationID, "bearer-tok", "usr_owner", acct.Revision)
+	if err != nil {
+		t.Fatalf("SetBearerToken: %v", err)
+	}
+	if afterTok.AuthMode != "token" || afterTok.BearerToken != "bearer-tok" ||
+		afterTok.AccessToken != "" || afterTok.RefreshToken != "" || afterTok.ClientID != "" ||
+		afterTok.ClientSecret != "" || afterTok.TokenEndpoint != "" || afterTok.Resource != "" || afterTok.Scope != "" {
+		t.Fatalf("PgStore SetBearerToken did not clear OAuth fields: %+v", afterTok)
+	}
+	if _, found, err := s.MemberCredential(ctx, acct.Name, "usr_member"); err != nil || found {
+		t.Fatalf("PgStore SetBearerToken kept member credential: found=%v err=%v", found, err)
+	}
+
+	// Caller-delegated accounts keep OAuth exchange fields on SetBearerToken.
+	if err := s.Create(ctx, Account{
+		Name: delegatedName, URL: "https://delegated.example/mcp", AuthMode: "token", BearerToken: "list-1",
+		CallerDelegated: true, ClientID: "del-cid", ClientSecret: "del-sec",
+		TokenEndpoint: "https://delegated.example/token", Resource: "https://delegated.example/mcp",
+	}); err != nil {
+		t.Fatalf("Create delegated: %v", err)
+	}
+	delegated, _ := s.Account(delegatedName)
+	updatedDelegated, err := s.SetBearerToken(ctx, delegated.Name, delegated.IncarnationID, "list-2", "usr_owner", delegated.Revision)
+	if err != nil {
+		t.Fatalf("SetBearerToken delegated: %v", err)
+	}
+	if updatedDelegated.ClientID != "del-cid" || updatedDelegated.ClientSecret != "del-sec" ||
+		updatedDelegated.TokenEndpoint != "https://delegated.example/token" || updatedDelegated.Resource != "https://delegated.example/mcp" {
+		t.Fatalf("PgStore SetBearerToken cleared CallerDelegated fields: %+v", updatedDelegated)
 	}
 }

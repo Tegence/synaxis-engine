@@ -90,9 +90,9 @@ func (s *FileStore) ApprovalAllowance(ctx context.Context, id string) (ApprovalA
 	return ApprovalAllowance{}, false, nil
 }
 
-func (s *FileStore) RevokeApprovalAllowance(ctx context.Context, id, actor string, at time.Time) (ApprovalAllowance, error) {
+func (s *FileStore) revokeApprovalAllowanceTransition(ctx context.Context, id, actor string, at time.Time) (ApprovalAllowance, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return ApprovalAllowance{}, err
+		return ApprovalAllowance{}, false, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -101,18 +101,48 @@ func (s *FileStore) RevokeApprovalAllowance(ctx context.Context, id, actor strin
 			continue
 		}
 		if a.RevokedAt != nil {
-			return copyApprovalAllowance(*a), nil
+			return copyApprovalAllowance(*a), false, nil
 		}
 		before := copyApprovalAllowance(*a)
+		prevList := append([]*ApprovalAllowance(nil), s.approvalAllowances...)
 		revoked := at.UTC()
 		a.RevokedAt, a.RevokedBy = &revoked, actor
+		s.pruneRevokedAllowancesLocked()
 		if err := s.saveLocked(); err != nil {
 			*a = before
-			return ApprovalAllowance{}, err
+			s.approvalAllowances = prevList
+			return ApprovalAllowance{}, false, err
 		}
-		return copyApprovalAllowance(*a), nil
+		return copyApprovalAllowance(*a), true, nil
 	}
-	return ApprovalAllowance{}, ErrAllowanceNotFound
+	return ApprovalAllowance{}, false, ErrAllowanceNotFound
+}
+
+func (s *FileStore) pruneRevokedAllowancesLocked() {
+	revokedCount := 0
+	for _, entry := range s.approvalAllowances {
+		if entry.RevokedAt != nil {
+			revokedCount++
+		}
+	}
+	if revokedCount <= maxApprovalAllowances {
+		return
+	}
+	drop := revokedCount - maxApprovalAllowances
+	kept := make([]*ApprovalAllowance, 0, len(s.approvalAllowances)-drop)
+	for _, entry := range s.approvalAllowances {
+		if entry.RevokedAt != nil && drop > 0 {
+			drop--
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	s.approvalAllowances = kept
+}
+
+func (s *FileStore) RevokeApprovalAllowance(ctx context.Context, id, actor string, at time.Time) (ApprovalAllowance, error) {
+	a, _, err := s.revokeApprovalAllowanceTransition(ctx, id, actor, at)
+	return a, err
 }
 
 // UseApprovalAllowance counts the use in memory only: CALLS SINCE is a
@@ -194,6 +224,10 @@ func allowanceKeyArgs(k allowanceKey) []any {
 	return []any{k.Connector, k.EndpointKind, k.EndpointGeneration, k.Account, k.AccountIncarnationID, k.ConnectionNamespaceID, k.Tool}
 }
 
+// approvalAllowanceGrantLockID serializes concurrent PgStore grants inside
+// a short transaction so active-allowance capacity checks never race.
+const approvalAllowanceGrantLockID int64 = 0x53594e414c570001
+
 func (s *PgStore) GrantApprovalAllowance(ctx context.Context, a ApprovalAllowance) (ApprovalAllowance, error) {
 	if !validNewAllowance(a) {
 		return ApprovalAllowance{}, ErrAllowanceNotEligible
@@ -202,26 +236,42 @@ func (s *PgStore) GrantApprovalAllowance(ctx context.Context, a ApprovalAllowanc
 	if err != nil {
 		return ApprovalAllowance{}, fmt.Errorf("encrypt allowance grantor: %w", err)
 	}
-	var active int
-	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM narthex_approval_allowances WHERE revoked_at IS NULL`).Scan(&active); err != nil {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
 		return ApprovalAllowance{}, err
 	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, approvalAllowanceGrantLockID); err != nil {
+		return ApprovalAllowance{}, err
+	}
+	existing, err := s.scanApprovalAllowance(tx.QueryRow(ctx,
+		`SELECT `+approvalAllowanceColumns+` FROM narthex_approval_allowances WHERE `+approvalAllowanceKeyPredicate, allowanceKeyArgs(a.key())...))
+	if err == nil {
+		return existing, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return ApprovalAllowance{}, err
+	}
+	var active int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM narthex_approval_allowances WHERE revoked_at IS NULL`).Scan(&active); err != nil {
+		return ApprovalAllowance{}, err
+	}
+	if active >= maxApprovalAllowances {
+		return ApprovalAllowance{}, ErrAllowanceCapacity
+	}
 	args := append(allowanceKeyArgs(a.key()), a.ID, a.GrantedAt, grantedBy, a.GrantedVia, a.SourceApprovalID)
-	if active < maxApprovalAllowances {
-		if _, err := s.pool.Exec(ctx, `
+	inserted, err := s.scanApprovalAllowance(tx.QueryRow(ctx, `
 INSERT INTO narthex_approval_allowances
     (connector,endpoint_kind,endpoint_generation,account,account_incarnation_id,connection_namespace_id,tool,id,granted_at,granted_by,granted_via,source_approval_id)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-ON CONFLICT (connector,endpoint_kind,endpoint_generation,account,account_incarnation_id,connection_namespace_id,tool) WHERE revoked_at IS NULL DO NOTHING`, args...); err != nil {
-			return ApprovalAllowance{}, err
-		}
+RETURNING `+approvalAllowanceColumns, args...))
+	if err != nil {
+		return ApprovalAllowance{}, err
 	}
-	existing, err := s.scanApprovalAllowance(s.pool.QueryRow(ctx,
-		`SELECT `+approvalAllowanceColumns+` FROM narthex_approval_allowances WHERE `+approvalAllowanceKeyPredicate, allowanceKeyArgs(a.key())...))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ApprovalAllowance{}, ErrAllowanceCapacity
+	if err := tx.Commit(ctx); err != nil {
+		return ApprovalAllowance{}, err
 	}
-	return existing, err
+	return inserted, nil
 }
 
 func (s *PgStore) ApprovalAllowances(ctx context.Context) ([]ApprovalAllowance, error) {
@@ -252,10 +302,10 @@ func (s *PgStore) ApprovalAllowance(ctx context.Context, id string) (ApprovalAll
 	return a, true, nil
 }
 
-func (s *PgStore) RevokeApprovalAllowance(ctx context.Context, id, actor string, at time.Time) (ApprovalAllowance, error) {
+func (s *PgStore) revokeApprovalAllowanceTransition(ctx context.Context, id, actor string, at time.Time) (ApprovalAllowance, bool, error) {
 	revokedBy, err := s.enc(actor)
 	if err != nil {
-		return ApprovalAllowance{}, fmt.Errorf("encrypt allowance revoker: %w", err)
+		return ApprovalAllowance{}, false, fmt.Errorf("encrypt allowance revoker: %w", err)
 	}
 	a, err := s.scanApprovalAllowance(s.pool.QueryRow(ctx, `
 UPDATE narthex_approval_allowances SET revoked_at=$2, revoked_by=$3
@@ -264,13 +314,21 @@ RETURNING `+approvalAllowanceColumns, id, at.UTC(), revokedBy))
 	if errors.Is(err, pgx.ErrNoRows) {
 		existing, found, readErr := s.ApprovalAllowance(ctx, id)
 		if readErr != nil {
-			return ApprovalAllowance{}, readErr
+			return ApprovalAllowance{}, false, readErr
 		}
 		if !found {
-			return ApprovalAllowance{}, ErrAllowanceNotFound
+			return ApprovalAllowance{}, false, ErrAllowanceNotFound
 		}
-		return existing, nil // already revoked
+		return existing, false, nil // already revoked
 	}
+	if err != nil {
+		return ApprovalAllowance{}, false, err
+	}
+	return a, true, nil
+}
+
+func (s *PgStore) RevokeApprovalAllowance(ctx context.Context, id, actor string, at time.Time) (ApprovalAllowance, error) {
+	a, _, err := s.revokeApprovalAllowanceTransition(ctx, id, actor, at)
 	return a, err
 }
 

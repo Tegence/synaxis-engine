@@ -715,3 +715,19 @@ func TestEnginePingWithoutAuditSinkStaysHealthy(t *testing.T) {
 		t.Fatalf("ping without audit sink response = %s", resp)
 	}
 }
+
+// The provider's redirect must not finish a connection in a browser that did
+// not enter the admin password: a nil Connector would panic if it were reached.
+func TestLegacyAdminCallbackNeedsTheStartingBrowser(t *testing.T) {
+	mux := http.NewServeMux()
+	registerLegacyAdminRoutes(mux, true, "pw", "https://engine.example", nil, nil, nil)
+	for _, cookie := range []string{"", "other-state"} {
+		req := httptest.NewRequest(http.MethodGet, "/admin/oauth/callback?state=s&code=c", nil)
+		req.AddCookie(&http.Cookie{Name: "synaxis_admin_connect", Value: cookie})
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("cookie %q = %d, want 403", cookie, rec.Code)
+		}
+	}
+}

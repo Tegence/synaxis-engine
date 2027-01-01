@@ -11,7 +11,12 @@ import (
 
 func (c *ConsoleAPI) handleCollaborationMCP(w http.ResponseWriter, r *http.Request) {
 	collaborationHeaders(w)
-	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	authHeader := r.Header.Get("Authorization")
+	if !strings.HasPrefix(authHeader, "Bearer ") {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	token := strings.TrimPrefix(authHeader, "Bearer ")
 	store, ok := c.libraryStore.(LibraryCollaborationStore)
 	if !ok || len(token) != 43 {
 		w.WriteHeader(http.StatusUnauthorized)
@@ -38,7 +43,7 @@ func (c *ConsoleAPI) handleCollaborationMCP(w http.ResponseWriter, r *http.Reque
 		result, err := store.Collaborate(ctx, actor, input)
 		if err != nil {
 			switch err {
-			case ErrCollaborationConflict, ErrCollaborationInvalid, ErrCollaborationForbidden:
+			case ErrCollaborationConflict, ErrCollaborationInvalid, ErrCollaborationForbidden, ErrCollaborationCapacity:
 				return mcp.NewToolResultError(err.Error()), nil
 			}
 			return mcp.NewToolResultError("Collaboration access is unavailable"), nil

@@ -650,7 +650,7 @@ func TestDCRClientsAreUnchangedByCIMD(t *testing.T) {
 	}
 	values := cimdAuthorizeValues(registered.ClientID, "https://dcr.example/callback")
 	page := h.authorizeGET(values)
-	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "<b>"+registered.ClientID+"</b>") {
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "<b>dcr.example</b>") {
 		t.Fatalf("DCR consent page = %d %s", page.Code, page.Body)
 	}
 	tokens := h.exchange(h.approve(t, values), registered.ClientID, "https://dcr.example/callback")

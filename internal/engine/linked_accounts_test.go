@@ -410,3 +410,29 @@ func TestLinkedAccountReadFailureIsClosed(t *testing.T) {
 		t.Fatal("failed account read returned partial or sensitive data")
 	}
 }
+
+func TestNormalizeLinkedAccountNameRejectsHiddenAndBidiRunes(t *testing.T) {
+	for _, label := range []string{
+		"ok\u202Espoof",
+		"zero\u200Bwidth",
+		"bom\uFEFFlabel",
+		"line\u2028sep",
+		"para\u2029sep",
+		"ctrl\x07bell",
+		strings.Repeat("é", 81), // 162 UTF-8 bytes > 160
+	} {
+		if _, err := normalizeLinkedAccountName(label); !errors.Is(err, ErrLinkedAccountInvalid) {
+			t.Fatalf("normalizeLinkedAccountName(%q) succeeded, want ErrLinkedAccountInvalid", label)
+		}
+	}
+	if got, err := normalizeLinkedAccountName("  Team Portal 🚀  "); err != nil || got != "Team Portal 🚀" {
+		t.Fatalf("valid UTF-8 label rejected: got=%q err=%v", got, err)
+	}
+}
+
+func TestFileCommitBrowserSignInMissingFlowReturnsRevisionError(t *testing.T) {
+	store := newLibraryFileStore(t)
+	if _, err := store.CommitBrowserSignIn(t.Context(), "bsign_missing", 1); !errors.Is(err, errBrowserRevision) {
+		t.Fatalf("missing flow commit err = %v, want errBrowserRevision", err)
+	}
+}

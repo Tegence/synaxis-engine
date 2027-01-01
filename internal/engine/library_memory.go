@@ -16,6 +16,12 @@ import (
 // write, recall, sharing, or forgetting authority.
 type LibraryMemoryStore interface {
 	LibraryConsoleMemoryPage(context.Context, LibraryConsolePageCursor, int) (LibraryConsoleMemoryPage, error)
+	LibraryConsoleFilteredMemoryPage(context.Context, LibraryConsolePageCursor, int, LibraryMemoryListFilter, time.Time) (LibraryConsoleMemoryPage, error)
+	// LibraryMemoryActiveForSurface returns the newest active, unexpired memories
+	// one agent surface owns, at most limit of them, for comparing a statement
+	// that is waiting for review with what the agent already recalls. Memories
+	// other agents share with it are not included.
+	LibraryMemoryActiveForSurface(context.Context, string, int, time.Time) (LibraryMemoryActiveSet, error)
 	LibraryMemory(context.Context, string) (LibraryMemory, bool)
 	LibraryMemoryVersions(context.Context, string) ([]LibraryMemoryVersion, error)
 	LibraryMemoryVersion(context.Context, string, string) (LibraryMemoryVersion, bool)
@@ -76,13 +82,17 @@ const (
 )
 
 var (
-	ErrLibraryMemoryNotFound               = errors.New("library memory not found")
-	ErrLibraryMemoryVersionNotFound        = errors.New("library memory version not found")
-	ErrLibraryMemoryVersionConflict        = errors.New("library memory version is not the current head")
-	ErrLibraryMemoryGrantNotFound          = errors.New("library memory grant not found")
-	ErrLibraryMemoryGrantExists            = errors.New("library memory already has a live grant for that agent surface")
-	ErrLibraryMemoryGrantOwner             = errors.New("library memory owner already has direct access")
-	ErrLibraryMemoryGrantIneligible        = errors.New("only an active, unexpired current memory version may be granted")
+	ErrLibraryMemoryNotFound        = errors.New("library memory not found")
+	ErrLibraryMemoryVersionNotFound = errors.New("library memory version not found")
+	ErrLibraryMemoryVersionConflict = errors.New("library memory version is not the current head")
+	ErrLibraryMemoryGrantNotFound   = errors.New("library memory grant not found")
+	ErrLibraryMemoryGrantExists     = errors.New("library memory already has a live grant for that agent surface")
+	ErrLibraryMemoryGrantOwner      = errors.New("library memory owner already has direct access")
+	ErrLibraryMemoryGrantIneligible = errors.New("only an active, unexpired current memory version may be granted")
+	// ErrLibraryMemoryReplacedChanged means a memory named in Replaces is gone,
+	// no longer active, belongs to another agent, or was edited or reviewed
+	// after the reviewer read it. Nothing in that review is applied.
+	ErrLibraryMemoryReplacedChanged        = errors.New("a memory to replace changed before it could be replaced")
 	ErrLibraryMemorySupersessionIneligible = errors.New("superseding memory must be a different active, unexpired memory")
 	// ErrLibraryMemoryEvidenceUnavailable intentionally collapses missing,
 	// mismatched, and unauthorized evidence for subject-bound proposals. MCP
@@ -148,18 +158,81 @@ type LibraryMemoryGrant struct {
 	RevokedAt           time.Time `json:"revokedAt,omitzero"`
 }
 
+// LibraryMemoryListFilter scopes a console memory page to one governance
+// bucket evaluated at a single UTC timestamp.
+type LibraryMemoryListFilter string
+
+const (
+	LibraryMemoryFilterAll     LibraryMemoryListFilter = ""
+	LibraryMemoryFilterActive  LibraryMemoryListFilter = "active"
+	LibraryMemoryFilterReview  LibraryMemoryListFilter = "review"
+	LibraryMemoryFilterHistory LibraryMemoryListFilter = "history"
+)
+
 // LibraryMemoryReview is a compare-to-version lifecycle mutation. Nil
 // freshness pointers preserve the values observed under the store's native
-// lock/transaction; a non-nil pointer explicitly replaces (or clears) one.
+// lock/transaction; a non-nil pointer replaces one, and Clear* explicitly
+// removes an existing timestamp.
 type LibraryMemoryReview struct {
-	MemoryVersionID      string
-	State                string
-	Trust                string
-	ExpiresAt            *time.Time
-	ReviewAfter          *time.Time
-	SupersededByMemoryID string
-	ReviewedBy           string
-	ReviewedAt           time.Time
+	MemoryVersionID string
+	// ExpectedUpdatedAt, when set, is the UpdatedAt the reviewer read. A
+	// decision recorded since then is a conflict, never silently reversed.
+	ExpectedUpdatedAt       *time.Time
+	State                   string
+	Trust                   string
+	ExpiresAt               *time.Time
+	ClearExpiresAt          bool
+	ReviewAfter             *time.Time
+	ClearReviewAfter        bool
+	RequireFutureActivation bool
+	SupersededByMemoryID    string
+	// Replaces names active memories of the same agent that this approval
+	// supersedes in the same transaction: either every one is replaced and the
+	// reviewed memory is active, or nothing changes.
+	Replaces   []LibraryMemoryReplacement
+	ReviewedBy string
+	ReviewedAt time.Time
+}
+
+// LibraryMemoryReplacement pins the exact memory a reviewer read before
+// deciding to replace it.
+type LibraryMemoryReplacement struct {
+	MemoryID          string
+	MemoryVersionID   string
+	ExpectedUpdatedAt time.Time
+}
+
+// LibraryMemoryActiveSet is one agent surface's own recallable memory.
+// Complete is false when older or unreadable memories were left out.
+type LibraryMemoryActiveSet struct {
+	Items    []LibraryMemoryActiveItem
+	Complete bool
+}
+
+// LibraryMemoryActiveItem is one active memory with its exact current version.
+// LiveGrants counts the other agents that read it through a live handoff.
+type LibraryMemoryActiveItem struct {
+	Memory     LibraryMemory
+	Version    LibraryMemoryVersion
+	LiveGrants int
+}
+
+// LibraryMemoryPrecondition guards a correction or permanent forget against
+// concurrent revisions or reviews observed since the caller last read the card.
+type LibraryMemoryPrecondition struct {
+	ExpectedVersionID string
+	ExpectedUpdatedAt *time.Time
+}
+
+func libraryMemoryPreconditionMatches(memory LibraryMemory, pre LibraryMemoryPrecondition) bool {
+	if pre.ExpectedVersionID != "" && memory.CurrentVersionID != pre.ExpectedVersionID {
+		return false
+	}
+	if pre.ExpectedUpdatedAt != nil &&
+		!memory.UpdatedAt.UTC().Truncate(time.Microsecond).Equal(pre.ExpectedUpdatedAt.UTC().Truncate(time.Microsecond)) {
+		return false
+	}
+	return true
 }
 
 // LibraryMemorySelection is the internal exact-version access projection used
@@ -174,9 +247,16 @@ type LibraryMemorySelection struct {
 
 // LibraryConsoleMemoryPage is a bounded keyset page. Preview is the only
 // authored-content projection and is derived from each returned current head.
+// ReviewCount is the exact store-wide count of memories currently needing
+// review at the page's evaluation timestamp, independent of filter or cursor.
 type LibraryConsoleMemoryPage struct {
-	Memories   []LibraryMemory
-	NextCursor LibraryConsolePageCursor
+	Memories    []LibraryMemory
+	NextCursor  LibraryConsolePageCursor
+	ReviewCount int
+	// Contents holds the full current statement of each returned memory by ID,
+	// for comparisons inside the Engine. It never leaves with the page, and an
+	// unreadable statement has no entry.
+	Contents map[string]string
 }
 
 func newLibraryMemoryID() string        { return "libmem_" + newEpoch() }
@@ -404,6 +484,104 @@ func prepareLibraryMemoryInitial(memory LibraryMemory, version LibraryMemoryVers
 
 func libraryMemoryIsRecallable(memory LibraryMemory, now time.Time) bool {
 	return memory.State == LibraryMemoryStateActive && (memory.ExpiresAt.IsZero() || memory.ExpiresAt.After(now))
+}
+
+func validLibraryMemoryListFilter(filter LibraryMemoryListFilter) bool {
+	switch filter {
+	case LibraryMemoryFilterAll, LibraryMemoryFilterActive, LibraryMemoryFilterReview, LibraryMemoryFilterHistory:
+		return true
+	default:
+		return false
+	}
+}
+
+func libraryMemoryEffectivelyExpired(memory LibraryMemory, now time.Time) bool {
+	return memory.State == LibraryMemoryStateExpired || (!memory.ExpiresAt.IsZero() && !memory.ExpiresAt.After(now))
+}
+
+func libraryMemoryReviewDue(memory LibraryMemory, now time.Time) bool {
+	return memory.State == LibraryMemoryStateActive &&
+		!libraryMemoryEffectivelyExpired(memory, now) &&
+		!memory.ReviewAfter.IsZero() &&
+		!memory.ReviewAfter.After(now)
+}
+
+func libraryMemoryNeedsReview(memory LibraryMemory, now time.Time) bool {
+	if libraryMemoryEffectivelyExpired(memory, now) {
+		return false
+	}
+	return memory.State == LibraryMemoryStateProposed ||
+		memory.State == LibraryMemoryStateDisputed ||
+		libraryMemoryReviewDue(memory, now)
+}
+
+func libraryMemoryMatchesFilter(memory LibraryMemory, filter LibraryMemoryListFilter, now time.Time) bool {
+	switch filter {
+	case LibraryMemoryFilterAll:
+		return true
+	case LibraryMemoryFilterActive:
+		return memory.State == LibraryMemoryStateActive && !libraryMemoryEffectivelyExpired(memory, now)
+	case LibraryMemoryFilterReview:
+		return libraryMemoryNeedsReview(memory, now)
+	case LibraryMemoryFilterHistory:
+		return memory.State == LibraryMemoryStateSuperseded || libraryMemoryEffectivelyExpired(memory, now)
+	default:
+		return false
+	}
+}
+
+func validateLibraryMemoryReviewFreshnessFlags(review LibraryMemoryReview) error {
+	if review.ClearExpiresAt && review.ExpiresAt != nil {
+		return errors.New("expiresAt and clearExpiresAt cannot both be set")
+	}
+	if review.ClearReviewAfter && review.ReviewAfter != nil {
+		return errors.New("reviewAfter and clearReviewAfter cannot both be set")
+	}
+	return nil
+}
+
+func normalizeLibraryMemoryReviewTime(reviewedAt time.Time) time.Time {
+	if reviewedAt.IsZero() {
+		reviewedAt = time.Now().UTC()
+	}
+	return reviewedAt.UTC().Truncate(time.Microsecond)
+}
+
+func libraryMemoryReviewIsStale(memory LibraryMemory, review LibraryMemoryReview) bool {
+	return review.ExpectedUpdatedAt != nil &&
+		!memory.UpdatedAt.Truncate(time.Microsecond).Equal(review.ExpectedUpdatedAt.Truncate(time.Microsecond))
+}
+
+func applyLibraryMemoryReviewFreshness(memory *LibraryMemory, review LibraryMemoryReview) {
+	if review.ClearExpiresAt {
+		memory.ExpiresAt = time.Time{}
+	} else if review.ExpiresAt != nil {
+		memory.ExpiresAt = review.ExpiresAt.UTC()
+	}
+	if review.ClearReviewAfter {
+		memory.ReviewAfter = time.Time{}
+	} else if review.ReviewAfter != nil {
+		memory.ReviewAfter = review.ReviewAfter.UTC()
+	}
+}
+
+func validateLibraryMemoryActivationFreshness(memory LibraryMemory, review LibraryMemoryReview, now time.Time) error {
+	if !review.RequireFutureActivation || memory.State != LibraryMemoryStateActive {
+		return nil
+	}
+	if review.ExpiresAt != nil && !review.ExpiresAt.After(now) {
+		return &libraryMemoryRequestError{"expiresAt must be in the future"}
+	}
+	if review.ReviewAfter != nil && !review.ReviewAfter.After(now) {
+		return &libraryMemoryRequestError{"reviewAfter must be in the future"}
+	}
+	if !memory.ExpiresAt.IsZero() && !memory.ExpiresAt.After(now) {
+		return &libraryMemoryRequestError{"cannot approve an expired memory; clear or extend expiresAt"}
+	}
+	if !memory.ExpiresAt.IsZero() && !memory.ReviewAfter.IsZero() && !memory.ReviewAfter.Before(memory.ExpiresAt) {
+		return &libraryMemoryRequestError{"reviewAfter must be before expiresAt"}
+	}
+	return nil
 }
 
 func copyLibraryMemory(memory LibraryMemory) LibraryMemory                       { return memory }

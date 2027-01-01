@@ -341,16 +341,16 @@ ORDER BY period_start DESC LIMIT 1 FOR UPDATE`,
 	resetAt := period.Grant.PeriodEnd
 	switch {
 	case period.CallsUsed >= period.Grant.Limits.Calls:
-		e := usageError("usage_calls_exhausted", "The workspace has used its current tool-call allowance.")
+		e := usageExhausted("usage_calls_exhausted", "tool-call", period.Grant)
 		e.Limit, e.Used, e.ResetAt = period.Grant.Limits.Calls, period.CallsUsed, &resetAt
 		return UsageReservation{}, e
 	case period.RuntimeMilliseconds >= period.Grant.Limits.RuntimeSeconds*1000:
-		e := usageError("usage_runtime_exhausted", "The workspace has used its current tool-runtime allowance.")
+		e := usageExhausted("usage_runtime_exhausted", "tool-runtime", period.Grant)
 		e.Limit, e.Used, e.ResetAt = period.Grant.Limits.RuntimeSeconds,
 			ceilMilliseconds(period.RuntimeMilliseconds), &resetAt
 		return UsageReservation{}, e
 	case period.TransferBytesUsed >= period.Grant.Limits.TransferBytes:
-		e := usageError("usage_transfer_exhausted", "The workspace has used its current data-transfer allowance.")
+		e := usageExhausted("usage_transfer_exhausted", "data-transfer", period.Grant)
 		e.Limit, e.Used, e.ResetAt = period.Grant.Limits.TransferBytes,
 			period.TransferBytesUsed, &resetAt
 		return UsageReservation{}, e

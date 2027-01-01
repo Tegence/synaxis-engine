@@ -35,6 +35,7 @@ type PgStore struct {
 	poolCloseAfterAuditOnce sync.Once
 }
 
+var _ ConnectorStore = (*PgStore)(nil)
 var _ NamespaceStore = (*PgStore)(nil)
 var _ ConnectionNamespaceStore = (*PgStore)(nil)
 var _ StaticOAuthConfigStore = (*PgStore)(nil)
@@ -53,6 +54,11 @@ func (s *PgStore) enc(v string) (string, error)      { return s.cipher.Encrypt(v
 func (s *PgStore) dec(v string) (string, error)      { return s.cipher.Decrypt(v) }
 func (s *PgStore) encBytes(v []byte) ([]byte, error) { return s.cipher.EncryptBytes(v) }
 func (s *PgStore) decBytes(v []byte) ([]byte, error) { return s.cipher.DecryptBytes(v) }
+
+// ensureEnc and ensureEncBytes are for the at-rest migrations, which re-run
+// over rows that may already be sealed. Never use them on user-supplied values.
+func (s *PgStore) ensureEnc(v string) (string, error)      { return s.cipher.EnsureEncrypted(v) }
+func (s *PgStore) ensureEncBytes(v []byte) ([]byte, error) { return s.cipher.EnsureEncryptedBytes(v) }
 
 // Engine schema DDL, in this file and in the other *_pg.go schema consts, is
 // idempotent and runs in full on every start (NewPgStore). It must also run
@@ -117,6 +123,7 @@ ALTER TABLE narthex_accounts ADD COLUMN IF NOT EXISTS tool_overrides JSONB NOT N
 ALTER TABLE narthex_accounts ADD COLUMN IF NOT EXISTS read_only BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE narthex_accounts ADD COLUMN IF NOT EXISTS member_credentials BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE narthex_accounts ADD COLUMN IF NOT EXISTS caller_delegated BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE narthex_accounts ADD COLUMN IF NOT EXISTS credential_subject TEXT NOT NULL DEFAULT '';
 ALTER TABLE narthex_accounts ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL DEFAULT '';
 ALTER TABLE narthex_accounts ADD COLUMN IF NOT EXISTS connection_namespace_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE narthex_accounts ADD COLUMN IF NOT EXISTS connection_scope TEXT NOT NULL DEFAULT 'shared';
@@ -230,7 +237,8 @@ ALTER TABLE narthex_connection_namespaces ADD COLUMN IF NOT EXISTS updated_at TI
 
 // knowledgeSchema stores encrypted, versioned source projections.
 const knowledgeSchema = `
-CREATE TABLE IF NOT EXISTS synaxis_knowledge_documents (source text NOT NULL, id text NOT NULL, version bigint NOT NULL CHECK(version>0), digest text NOT NULL, payload text NOT NULL, PRIMARY KEY(source,id));
+CREATE TABLE IF NOT EXISTS synaxis_knowledge_documents (source text NOT NULL, id text NOT NULL, version bigint NOT NULL CHECK(version>0), digest text NOT NULL, deleted boolean NOT NULL DEFAULT false, payload text NOT NULL, PRIMARY KEY(source,id));
+ALTER TABLE synaxis_knowledge_documents ADD COLUMN IF NOT EXISTS deleted boolean NOT NULL DEFAULT false;
 `
 
 // librarySchema is intentionally independent of the legacy narthex_skills
@@ -1100,7 +1108,7 @@ func isCheckViolation(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "23514"
 }
 
-const accountCols = `name,label,workspace,url,auth_mode,connection_namespace_id,connection_scope,owner_subject,revision,incarnation_id,client_id,client_secret,access_token,refresh_token,token_endpoint,resource,scope,bearer_token,disabled_tools,tool_overrides,read_only,member_credentials,caller_delegated`
+const accountCols = `name,label,workspace,url,auth_mode,connection_namespace_id,connection_scope,owner_subject,revision,incarnation_id,client_id,client_secret,access_token,refresh_token,token_endpoint,resource,scope,bearer_token,disabled_tools,tool_overrides,read_only,member_credentials,caller_delegated,credential_subject`
 
 const engineSchemaBootstrapLock = "narthex-engine-schema-bootstrap:v1"
 
@@ -1157,6 +1165,10 @@ func NewPgStore(ctx context.Context, dsn string) (*PgStore, error) {
 		closePool()
 		return nil, fmt.Errorf("ensure member credentials schema: %w", err)
 	}
+	if _, err := pool.Exec(ctx, toolReviewsSchema); err != nil {
+		closePool()
+		return nil, fmt.Errorf("ensure tool reviews schema: %w", err)
+	}
 	if _, err := pool.Exec(ctx, linkedAccountsSchema); err != nil {
 		closePool()
 		return nil, fmt.Errorf("ensure linked accounts schema: %w", err)
@@ -1198,6 +1210,10 @@ func NewPgStore(ctx context.Context, dsn string) (*PgStore, error) {
 		closePool()
 		return nil, fmt.Errorf("migrate tool_calls schema: %w", err)
 	}
+	if _, err := pool.Exec(ctx, activityIndexes); err != nil {
+		closePool()
+		return nil, fmt.Errorf("index tool_calls: %w", err)
+	}
 	if _, err := pool.Exec(ctx, connectorsSchema); err != nil {
 		closePool()
 		return nil, fmt.Errorf("ensure connectors schema: %w", err)
@@ -1226,9 +1242,21 @@ func NewPgStore(ctx context.Context, dsn string) (*PgStore, error) {
 		closePool()
 		return nil, fmt.Errorf("ensure approval allowances schema: %w", err)
 	}
+	if _, err := pool.Exec(ctx, mcpClientEgressSchema); err != nil {
+		closePool()
+		return nil, fmt.Errorf("ensure MCP client egress policy schema: %w", err)
+	}
+	if _, err := pool.Exec(ctx, mcpClientEgressMigrate); err != nil {
+		closePool()
+		return nil, fmt.Errorf("migrate MCP client egress policy schema: %w", err)
+	}
 	if _, err := pool.Exec(ctx, pendingToolHintsMigrate); err != nil {
 		closePool()
 		return nil, fmt.Errorf("migrate pending call tool hints: %w", err)
+	}
+	if _, err := pool.Exec(ctx, pendingRetryMigrate); err != nil {
+		closePool()
+		return nil, fmt.Errorf("migrate pending call retry approvals: %w", err)
 	}
 	if _, err := pool.Exec(ctx, usageSchema); err != nil {
 		closePool()
@@ -1626,18 +1654,22 @@ CREATE TABLE IF NOT EXISTS narthex_connectors (
     max_result_bytes BIGINT NOT NULL DEFAULT 0,
     redact           JSONB NOT NULL DEFAULT '[]'::jsonb,
     disable_injection_scan BOOLEAN NOT NULL DEFAULT false,
-    epoch            TEXT NOT NULL DEFAULT ''
+    epoch            TEXT NOT NULL DEFAULT '',
+    revision         BIGINT NOT NULL DEFAULT 1 CHECK (revision >= 1)
 );`
 
 // idempotent migrations for tables created before approval/record/guardrail
-// columns existed.
+// or revision columns existed.
 const connectorsMigrate = `
 ALTER TABLE narthex_connectors ADD COLUMN IF NOT EXISTS approval JSONB NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE narthex_connectors ADD COLUMN IF NOT EXISTS record BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE narthex_connectors ADD COLUMN IF NOT EXISTS max_result_bytes BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE narthex_connectors ADD COLUMN IF NOT EXISTS redact JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE narthex_connectors ADD COLUMN IF NOT EXISTS disable_injection_scan BOOLEAN NOT NULL DEFAULT false;
-ALTER TABLE narthex_connectors ADD COLUMN IF NOT EXISTS epoch TEXT NOT NULL DEFAULT '';`
+ALTER TABLE narthex_connectors ADD COLUMN IF NOT EXISTS epoch TEXT NOT NULL DEFAULT '';
+ALTER TABLE narthex_connectors ADD COLUMN IF NOT EXISTS revision BIGINT NOT NULL DEFAULT 1;
+ALTER TABLE narthex_connectors ALTER COLUMN revision SET DEFAULT 1;
+UPDATE narthex_connectors SET revision=1 WHERE revision < 1;`
 
 const namespacesSchema = `
 CREATE TABLE IF NOT EXISTS narthex_namespaces (
@@ -1721,7 +1753,7 @@ func (s *PgStore) scanAccount(row accountScanner) (Account, error) {
 		&a.IncarnationID,
 		&a.ClientID, &a.ClientSecret, &a.AccessToken, &a.RefreshToken,
 		&a.TokenEndpoint, &a.Resource, &a.Scope, &a.BearerToken,
-		&a.DisabledTools, &overrides, &a.ReadOnly, &a.MemberCredentials, &a.CallerDelegated,
+		&a.DisabledTools, &overrides, &a.ReadOnly, &a.MemberCredentials, &a.CallerDelegated, &a.CredentialSubject,
 	)
 	if err != nil {
 		return Account{}, err
@@ -1846,7 +1878,7 @@ func (s *PgStore) UpdateTokens(ctx context.Context, name, expectedIncarnationID,
 // revision. The lock/CAS is intentional: a manager who was just removed from
 // a namespace must not be able to race a token write that restores stale
 // account metadata through a whole-row Upsert.
-func (s *PgStore) SetBearerToken(ctx context.Context, name, expectedIncarnationID, token string, expectedRevision int64) (Account, error) {
+func (s *PgStore) SetBearerToken(ctx context.Context, name, expectedIncarnationID, token, subject string, expectedRevision int64) (Account, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Account{}, err
@@ -1869,13 +1901,27 @@ func (s *PgStore) SetBearerToken(ctx context.Context, name, expectedIncarnationI
 	if err != nil {
 		return Account{}, fmt.Errorf("encrypt bearer token: %w", err)
 	}
-	updated, err := s.scanAccount(tx.QueryRow(ctx, `
+	clearingOAuth := !current.CallerDelegated && current.AuthMode != "token"
+	updateSQL := `
 UPDATE narthex_accounts
-SET auth_mode='token', bearer_token=$2, revision=revision+1
+SET auth_mode='token', bearer_token=$2, credential_subject=$3, revision=revision+1
 WHERE name=$1
-RETURNING `+accountCols, name, encryptedToken))
+RETURNING ` + accountCols
+	if clearingOAuth {
+		updateSQL = `
+UPDATE narthex_accounts
+SET auth_mode='token', bearer_token=$2, credential_subject=$3, access_token='', refresh_token='', client_id='', client_secret='', token_endpoint='', resource='', scope='', revision=revision+1
+WHERE name=$1
+RETURNING ` + accountCols
+	}
+	updated, err := s.scanAccount(tx.QueryRow(ctx, updateSQL, name, encryptedToken, subject))
 	if err != nil {
 		return Account{}, err
+	}
+	if clearingOAuth {
+		if _, err := tx.Exec(ctx, `DELETE FROM narthex_account_member_credentials WHERE account_name=$1`, name); err != nil {
+			return Account{}, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return Account{}, err
@@ -1921,12 +1967,12 @@ func (s *PgStore) Create(ctx context.Context, a Account) error {
 	}
 	tag, err := tx.Exec(ctx, `
 INSERT INTO narthex_accounts (`+accountCols+`)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
 ON CONFLICT (name) DO NOTHING`,
 		a.Name, a.Label, a.Group, a.URL, a.AuthMode,
 		a.ConnectionNamespaceID, a.ConnectionScope, a.OwnerSubject, a.Revision,
 		a.IncarnationID, a.ClientID, clientSecret, accessToken, refreshToken,
-		a.TokenEndpoint, a.Resource, a.Scope, bearerToken, a.DisabledTools, ob, a.ReadOnly, a.MemberCredentials, a.CallerDelegated)
+		a.TokenEndpoint, a.Resource, a.Scope, bearerToken, a.DisabledTools, ob, a.ReadOnly, a.MemberCredentials, a.CallerDelegated, a.CredentialSubject)
 	if err != nil {
 		return err
 	}
@@ -2020,7 +2066,7 @@ func (s *PgStore) Upsert(ctx context.Context, a Account) error {
 	}
 	_, err = tx.Exec(ctx, `
 INSERT INTO narthex_accounts (`+accountCols+`)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
 ON CONFLICT (name) DO UPDATE SET
   label=$2, workspace=$3, url=$4, auth_mode=$5,
   connection_namespace_id=$6, connection_scope=$7, owner_subject=$8, revision=$9,
@@ -2030,11 +2076,11 @@ ON CONFLICT (name) DO UPDATE SET
 	END,
   client_id=$11, client_secret=$12, access_token=$13, refresh_token=$14,
   token_endpoint=$15, resource=$16, scope=$17, bearer_token=$18,
-  disabled_tools=$19, tool_overrides=$20, read_only=$21, member_credentials=$22, caller_delegated=$23`,
+  disabled_tools=$19, tool_overrides=$20, read_only=$21, member_credentials=$22, caller_delegated=$23, credential_subject=$24`,
 		a.Name, a.Label, a.Group, a.URL, a.AuthMode,
 		a.ConnectionNamespaceID, a.ConnectionScope, a.OwnerSubject, a.Revision,
 		a.IncarnationID, a.ClientID, clientSecret, accessToken, refreshToken,
-		a.TokenEndpoint, a.Resource, a.Scope, bearerToken, a.DisabledTools, ob, a.ReadOnly, a.MemberCredentials, a.CallerDelegated)
+		a.TokenEndpoint, a.Resource, a.Scope, bearerToken, a.DisabledTools, ob, a.ReadOnly, a.MemberCredentials, a.CallerDelegated, a.CredentialSubject)
 	if err != nil {
 		return err
 	}
@@ -2069,17 +2115,10 @@ func (s *PgStore) CompleteOAuth(ctx context.Context, precondition OAuthCompletio
 	if err != nil {
 		return Account{}, err
 	}
-	if precondition.IncarnationID == "" || current.IncarnationID != precondition.IncarnationID {
-		return Account{}, ErrConnectAccountReplaced
+	if err := precondition.validateAccount(current); err != nil {
+		return Account{}, err
 	}
-	if !equalAccountURL(current.URL, precondition.URL) {
-		return Account{}, ErrConnectAccountURLChanged
-	}
-	if current.ConnectionNamespaceID != precondition.ConnectionNamespaceID ||
-		current.ConnectionScope != precondition.ConnectionScope ||
-		current.OwnerSubject != precondition.OwnerSubject {
-		return Account{}, ErrConnectAccountMoved
-	}
+	before := current
 
 	refresh := completion.RefreshToken
 	if refresh == "" && current.ClientID == completion.ClientID {
@@ -2100,21 +2139,27 @@ func (s *PgStore) CompleteOAuth(ctx context.Context, precondition OAuthCompletio
 	if _, err := tx.Exec(ctx, `
 UPDATE narthex_accounts
 SET auth_mode='oauth', client_id=$2, client_secret=$3, access_token=$4,
-    refresh_token=$5, token_endpoint=$6, resource=$7, scope=$8, bearer_token=''
+    refresh_token=$5, token_endpoint=$6, resource=$7, scope=$8, bearer_token='', credential_subject=$9
 WHERE name=$1`, completion.Name, completion.ClientID, encryptedClientSecret,
 		encryptedAccessToken, encryptedRefreshToken, completion.TokenEndpoint,
-		completion.Resource, completion.Scope); err != nil {
+		completion.Resource, completion.Scope, completion.CredentialSubject); err != nil {
 		return Account{}, err
+	}
+	after := current
+	after.AuthMode = "oauth"
+	after.ClientID, after.ClientSecret = completion.ClientID, completion.ClientSecret
+	after.AccessToken, after.RefreshToken = completion.AccessToken, refresh
+	after.TokenEndpoint, after.Resource, after.Scope = completion.TokenEndpoint, completion.Resource, completion.Scope
+	after.BearerToken, after.CredentialSubject = "", completion.CredentialSubject
+	if before.ClientID != "" && oauthClientBindingChanged(before, after) {
+		if _, err := tx.Exec(ctx, `DELETE FROM narthex_account_member_credentials WHERE account_name=$1`, completion.Name); err != nil {
+			return Account{}, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return Account{}, err
 	}
-	current.AuthMode = "oauth"
-	current.ClientID, current.ClientSecret = completion.ClientID, completion.ClientSecret
-	current.AccessToken, current.RefreshToken = completion.AccessToken, refresh
-	current.TokenEndpoint, current.Resource, current.Scope = completion.TokenEndpoint, completion.Resource, completion.Scope
-	current.BearerToken = ""
-	return current, nil
+	return after, nil
 }
 
 // SaveStaticOAuthConfig records a pre-registered OAuth application before the
@@ -2135,17 +2180,10 @@ func (s *PgStore) SaveStaticOAuthConfig(ctx context.Context, name string, precon
 	if err != nil {
 		return Account{}, err
 	}
-	if precondition.IncarnationID == "" || current.IncarnationID != precondition.IncarnationID {
-		return Account{}, ErrConnectAccountReplaced
+	if err := precondition.validateAccount(current); err != nil {
+		return Account{}, err
 	}
-	if !equalAccountURL(current.URL, precondition.URL) {
-		return Account{}, ErrConnectAccountURLChanged
-	}
-	if current.ConnectionNamespaceID != precondition.ConnectionNamespaceID ||
-		current.ConnectionScope != precondition.ConnectionScope ||
-		current.OwnerSubject != precondition.OwnerSubject {
-		return Account{}, ErrConnectAccountMoved
-	}
+	before := current
 	encryptedClientSecret, err := s.enc(config.ClientSecret)
 	if err != nil {
 		return Account{}, fmt.Errorf("encrypt OAuth client secret: %w", err)
@@ -2157,13 +2195,19 @@ SET client_id=$2, client_secret=$3, scope=$4
 WHERE name=$1`, name, config.ClientID, encryptedClientSecret, config.Scope); err != nil {
 		return Account{}, err
 	}
+	after := current
+	after.ClientID = config.ClientID
+	after.ClientSecret = config.ClientSecret
+	after.Scope = config.Scope
+	if before.ClientID != "" && oauthClientBindingChanged(before, after) {
+		if _, err := tx.Exec(ctx, `DELETE FROM narthex_account_member_credentials WHERE account_name=$1`, name); err != nil {
+			return Account{}, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return Account{}, err
 	}
-	current.ClientID = config.ClientID
-	current.ClientSecret = config.ClientSecret
-	current.Scope = config.Scope
-	return current, nil
+	return after, nil
 }
 
 func (s *PgStore) Account(name string) (Account, bool) {
@@ -2223,9 +2267,14 @@ func (s *PgStore) UpdateAccountPolicy(ctx context.Context, name string, precondi
 		current.ReadOnly = *mutation.ReadOnly
 		changed = true
 	}
-	if mutation.MemberCredentials != nil && current.MemberCredentials != *mutation.MemberCredentials {
-		current.MemberCredentials = *mutation.MemberCredentials
-		changed = true
+	if mutation.MemberCredentials != nil {
+		if *mutation.MemberCredentials && current.IsPersonal() {
+			return Account{}, fmt.Errorf("%w: personal connections cannot use each member's own account", ErrInvalidConnectionScope)
+		}
+		if current.MemberCredentials != *mutation.MemberCredentials {
+			current.MemberCredentials = *mutation.MemberCredentials
+			changed = true
+		}
 	}
 	if !changed {
 		if err := tx.Commit(ctx); err != nil {
@@ -2261,6 +2310,11 @@ RETURNING `+accountCols,
 	}
 	if err != nil {
 		return Account{}, err
+	}
+	if mutation.MemberCredentials != nil && !updated.MemberCredentials {
+		if _, err := tx.Exec(ctx, `DELETE FROM narthex_account_member_credentials WHERE account_name=$1`, current.Name); err != nil {
+			return Account{}, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return Account{}, err
@@ -2393,7 +2447,7 @@ WHERE slug IN (
 	// leave portable config referencing a nonexistent account.
 	if _, err := tx.Exec(ctx, `
 UPDATE narthex_connectors
-SET tools=tools - $1, approval=approval - $1
+SET tools=tools - $1, approval=approval - $1, revision=revision+1
 WHERE tools ? $1 OR approval ? $1`, name); err != nil {
 		return err
 	}
@@ -2442,7 +2496,8 @@ WHERE name=$1`, current.Name, current.Label, current.Revision); err != nil {
 // UpdatePortableAccountConfig atomically changes only the secret-free fields
 // carried by portable config. Ownership, credentials, and OAuth metadata are
 // intentionally absent from the UPDATE: an import based on an old export can
-// never overwrite a concurrent connection-namespace move.
+// never overwrite a concurrent connection-namespace move. Personal accounts are
+// rejected, and Revision advances when a field actually changes.
 func (s *PgStore) UpdatePortableAccountConfig(ctx context.Context, name string, update PortableAccountConfig) (Account, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -2456,25 +2511,46 @@ func (s *PgStore) UpdatePortableAccountConfig(ctx context.Context, name string, 
 	if err != nil {
 		return Account{}, err
 	}
+	if current.IsPersonal() {
+		return Account{}, fmt.Errorf("%w: %s", ErrPersonalAccountExposure, name)
+	}
 	update.Label = strings.TrimSpace(update.Label)
 	update.URL = strings.TrimSpace(update.URL)
 	if (current.BearerToken != "" || current.AccessToken != "" || current.RefreshToken != "" || current.ClientSecret != "") &&
 		!equalAccountURL(current.URL, update.URL) {
 		return Account{}, ErrConnectAccountURLChanged
 	}
-	overrides, err := json.Marshal(update.ToolOverrides)
+	disabled := append([]string(nil), update.DisabledTools...)
+	overridesMap := copyAccount(Account{ToolOverrides: update.ToolOverrides}).ToolOverrides
+	changed := current.Label != update.Label ||
+		current.URL != update.URL ||
+		current.ReadOnly != update.ReadOnly ||
+		!sameStrings(current.DisabledTools, disabled) ||
+		!sameToolOverrides(current.ToolOverrides, overridesMap)
+	if !changed {
+		if err := tx.Commit(ctx); err != nil {
+			return Account{}, err
+		}
+		return current, nil
+	}
+	overrides, err := json.Marshal(overridesMap)
 	if err != nil {
 		return Account{}, err
 	}
-	if update.ToolOverrides == nil {
+	if overridesMap == nil {
 		overrides = []byte(`{}`)
 	}
+	beforeRevision := current.Revision
+	current.Revision++
 	updated, err := s.scanAccount(tx.QueryRow(ctx, `
 UPDATE narthex_accounts
-SET label=$2,url=$3,disabled_tools=$4,tool_overrides=$5,read_only=$6
-WHERE name=$1
+SET label=$2,url=$3,disabled_tools=$4,tool_overrides=$5,read_only=$6,revision=$7
+WHERE name=$1 AND revision=$8
 RETURNING `+accountCols,
-		current.Name, update.Label, update.URL, update.DisabledTools, overrides, update.ReadOnly))
+		current.Name, update.Label, update.URL, disabled, overrides, update.ReadOnly, current.Revision, beforeRevision))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Account{}, ErrAccountPolicyPrecondition
+	}
 	if err != nil {
 		return Account{}, err
 	}
@@ -2507,27 +2583,40 @@ LIMIT 1`, accounts).Scan(&account)
 // ---- PgStore: ConnectorStore ----
 // No secrets in connectors — the cipher is not involved.
 
+const connectorSelectCols = `slug,label,tools,approval,record,max_result_bytes,redact,disable_injection_scan,epoch,revision`
+
+func scanConnector(row pgx.Row) (VirtualConnector, error) {
+	var c VirtualConnector
+	var tools, approval, redact []byte
+	if err := row.Scan(&c.Slug, &c.Label, &tools, &approval, &c.Record, &c.MaxResultBytes, &redact, &c.DisableInjectionScan, &c.Epoch, &c.Revision); err != nil {
+		return VirtualConnector{}, err
+	}
+	if err := json.Unmarshal(tools, &c.Tools); err != nil {
+		return VirtualConnector{}, fmt.Errorf("connector %q tools: %w", c.Slug, err)
+	}
+	if err := json.Unmarshal(approval, &c.Approval); err != nil {
+		return VirtualConnector{}, fmt.Errorf("connector %q approval: %w", c.Slug, err)
+	}
+	if err := json.Unmarshal(redact, &c.Redact); err != nil {
+		return VirtualConnector{}, fmt.Errorf("connector %q redact: %w", c.Slug, err)
+	}
+	if c.Revision < 1 {
+		c.Revision = 1
+	}
+	return c, nil
+}
+
 func (s *PgStore) Connectors(ctx context.Context) ([]VirtualConnector, error) {
-	rows, err := s.pool.Query(ctx, `SELECT slug,label,tools,approval,record,max_result_bytes,redact,disable_injection_scan,epoch FROM narthex_connectors ORDER BY slug`)
+	rows, err := s.pool.Query(ctx, `SELECT `+connectorSelectCols+` FROM narthex_connectors ORDER BY slug`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []VirtualConnector
 	for rows.Next() {
-		var c VirtualConnector
-		var tools, approval, redact []byte
-		if err := rows.Scan(&c.Slug, &c.Label, &tools, &approval, &c.Record, &c.MaxResultBytes, &redact, &c.DisableInjectionScan, &c.Epoch); err != nil {
+		c, err := scanConnector(rows)
+		if err != nil {
 			return nil, err
-		}
-		if err := json.Unmarshal(tools, &c.Tools); err != nil {
-			return nil, fmt.Errorf("connector %q tools: %w", c.Slug, err)
-		}
-		if err := json.Unmarshal(approval, &c.Approval); err != nil {
-			return nil, fmt.Errorf("connector %q approval: %w", c.Slug, err)
-		}
-		if err := json.Unmarshal(redact, &c.Redact); err != nil {
-			return nil, fmt.Errorf("connector %q redact: %w", c.Slug, err)
 		}
 		out = append(out, c)
 	}
@@ -2535,20 +2624,8 @@ func (s *PgStore) Connectors(ctx context.Context) ([]VirtualConnector, error) {
 }
 
 func (s *PgStore) VirtualConnector(ctx context.Context, slug string) (VirtualConnector, bool) {
-	var c VirtualConnector
-	var tools, approval, redact []byte
-	err := s.pool.QueryRow(ctx, `SELECT slug,label,tools,approval,record,max_result_bytes,redact,disable_injection_scan,epoch FROM narthex_connectors WHERE slug=$1`, slug).
-		Scan(&c.Slug, &c.Label, &tools, &approval, &c.Record, &c.MaxResultBytes, &redact, &c.DisableInjectionScan, &c.Epoch)
+	c, err := scanConnector(s.pool.QueryRow(ctx, `SELECT `+connectorSelectCols+` FROM narthex_connectors WHERE slug=$1`, slug))
 	if err != nil {
-		return VirtualConnector{}, false
-	}
-	if err := json.Unmarshal(tools, &c.Tools); err != nil {
-		return VirtualConnector{}, false
-	}
-	if err := json.Unmarshal(approval, &c.Approval); err != nil {
-		return VirtualConnector{}, false
-	}
-	if err := json.Unmarshal(redact, &c.Redact); err != nil {
 		return VirtualConnector{}, false
 	}
 	return c, true
@@ -2589,14 +2666,206 @@ func (s *PgStore) UpsertConnector(ctx context.Context, c VirtualConnector) error
 	if namespaceExists {
 		return fmt.Errorf("%w: %s", ErrEndpointCollision, c.Slug)
 	}
+	existing, err := scanConnector(tx.QueryRow(ctx, `SELECT `+connectorSelectCols+` FROM narthex_connectors WHERE slug=$1 FOR UPDATE`, c.Slug))
+	if err == nil {
+		if sameVirtualConnector(existing, c) && existing.Epoch == c.Epoch {
+			return tx.Commit(ctx)
+		}
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
 	_, err = tx.Exec(ctx, `
-INSERT INTO narthex_connectors (slug,label,tools,approval,record,max_result_bytes,redact,disable_injection_scan,epoch) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-ON CONFLICT (slug) DO UPDATE SET label=$2, tools=$3, approval=$4, record=$5, max_result_bytes=$6, redact=$7, disable_injection_scan=$8, epoch=$9`,
+INSERT INTO narthex_connectors (slug,label,tools,approval,record,max_result_bytes,redact,disable_injection_scan,epoch,revision) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,1)
+ON CONFLICT (slug) DO UPDATE SET label=$2, tools=$3, approval=$4, record=$5, max_result_bytes=$6, redact=$7, disable_injection_scan=$8, epoch=$9, revision=narthex_connectors.revision+1`,
 		c.Slug, c.Label, b, ab, c.Record, c.MaxResultBytes, rb, c.DisableInjectionScan, c.Epoch)
 	if err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func (s *PgStore) CreateConnector(ctx context.Context, c VirtualConnector) (VirtualConnector, error) {
+	b, err := json.Marshal(orEmpty(c.Tools))
+	if err != nil {
+		return VirtualConnector{}, err
+	}
+	ab, err := json.Marshal(orEmpty(c.Approval))
+	if err != nil {
+		return VirtualConnector{}, err
+	}
+	rb, err := json.Marshal(orEmptySlice(c.Redact))
+	if err != nil {
+		return VirtualConnector{}, err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return VirtualConnector{}, err
+	}
+	defer tx.Rollback(ctx)
+	if err := rejectPersonalAccountsTx(ctx, tx, accountNamesInToolMap(c.Tools)); err != nil {
+		return VirtualConnector{}, err
+	}
+	if err := rejectPersonalAccountsTx(ctx, tx, accountNamesInToolMap(c.Approval)); err != nil {
+		return VirtualConnector{}, err
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, c.Slug); err != nil {
+		return VirtualConnector{}, err
+	}
+	var namespaceExists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM narthex_namespaces WHERE slug=$1)`, c.Slug).Scan(&namespaceExists); err != nil {
+		return VirtualConnector{}, err
+	}
+	if namespaceExists {
+		return VirtualConnector{}, fmt.Errorf("%w: %s", ErrEndpointCollision, c.Slug)
+	}
+	created, err := scanConnector(tx.QueryRow(ctx, `
+INSERT INTO narthex_connectors (slug,label,tools,approval,record,max_result_bytes,redact,disable_injection_scan,epoch,revision)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,1)
+ON CONFLICT (slug) DO NOTHING
+RETURNING `+connectorSelectCols,
+		c.Slug, c.Label, b, ab, c.Record, c.MaxResultBytes, rb, c.DisableInjectionScan, c.Epoch))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return VirtualConnector{}, ErrConnectorExists
+		}
+		return VirtualConnector{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return VirtualConnector{}, err
+	}
+	return created, nil
+}
+
+func (s *PgStore) UpdateConnector(ctx context.Context, update VirtualConnector, precondition *ConnectorPrecondition) (VirtualConnector, error) {
+	b, err := json.Marshal(orEmpty(update.Tools))
+	if err != nil {
+		return VirtualConnector{}, err
+	}
+	ab, err := json.Marshal(orEmpty(update.Approval))
+	if err != nil {
+		return VirtualConnector{}, err
+	}
+	rb, err := json.Marshal(orEmptySlice(update.Redact))
+	if err != nil {
+		return VirtualConnector{}, err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return VirtualConnector{}, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, update.Slug); err != nil {
+		return VirtualConnector{}, err
+	}
+	current, err := scanConnector(tx.QueryRow(ctx, `SELECT `+connectorSelectCols+` FROM narthex_connectors WHERE slug=$1 FOR UPDATE`, update.Slug))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return VirtualConnector{}, ErrConnectorNotFound
+		}
+		return VirtualConnector{}, err
+	}
+	if precondition != nil && !connectorPreconditionMatches(current, *precondition) {
+		if current.Epoch != precondition.Generation {
+			return VirtualConnector{}, ErrEndpointGeneration
+		}
+		return VirtualConnector{}, ErrConnectorRevision
+	}
+	if err := rejectPersonalAccountsTx(ctx, tx, accountNamesInToolMap(update.Tools)); err != nil {
+		return VirtualConnector{}, err
+	}
+	if err := rejectPersonalAccountsTx(ctx, tx, accountNamesInToolMap(update.Approval)); err != nil {
+		return VirtualConnector{}, err
+	}
+	if sameVirtualConnector(current, update) {
+		if err := tx.Commit(ctx); err != nil {
+			return VirtualConnector{}, err
+		}
+		return current, nil
+	}
+	updated, err := scanConnector(tx.QueryRow(ctx, `
+UPDATE narthex_connectors
+SET label=$2, tools=$3, approval=$4, record=$5, max_result_bytes=$6, redact=$7, disable_injection_scan=$8, revision=revision+1
+WHERE slug=$1
+RETURNING `+connectorSelectCols,
+		update.Slug, update.Label, b, ab, update.Record, update.MaxResultBytes, rb, update.DisableInjectionScan))
+	if err != nil {
+		return VirtualConnector{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return VirtualConnector{}, err
+	}
+	return updated, nil
+}
+
+func (s *PgStore) RotateConnectorTokens(ctx context.Context, slug string, precondition ConnectorPrecondition, nextGeneration string) (VirtualConnector, string, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return VirtualConnector{}, "", err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, slug); err != nil {
+		return VirtualConnector{}, "", err
+	}
+	current, err := scanConnector(tx.QueryRow(ctx, `SELECT `+connectorSelectCols+` FROM narthex_connectors WHERE slug=$1 FOR UPDATE`, slug))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return VirtualConnector{}, "", ErrConnectorNotFound
+		}
+		return VirtualConnector{}, "", err
+	}
+	if !connectorPreconditionMatches(current, precondition) {
+		if current.Epoch != precondition.Generation {
+			return VirtualConnector{}, "", ErrEndpointGeneration
+		}
+		return VirtualConnector{}, "", ErrConnectorRevision
+	}
+	retiring := current.Epoch
+	if nextGeneration == "" || nextGeneration == retiring {
+		nextGeneration = newEndpointEpoch()
+	}
+	updated, err := scanConnector(tx.QueryRow(ctx, `
+UPDATE narthex_connectors
+SET epoch=$2, revision=revision+1
+WHERE slug=$1
+RETURNING `+connectorSelectCols, slug, nextGeneration))
+	if err != nil {
+		return VirtualConnector{}, "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return VirtualConnector{}, "", err
+	}
+	return updated, retiring, nil
+}
+
+func (s *PgStore) DeleteConnectorChecked(ctx context.Context, slug string, precondition ConnectorPrecondition) (string, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, slug); err != nil {
+		return "", err
+	}
+	var current VirtualConnector
+	if err := tx.QueryRow(ctx, `SELECT epoch,revision FROM narthex_connectors WHERE slug=$1 FOR UPDATE`, slug).Scan(&current.Epoch, &current.Revision); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", ErrConnectorNotFound
+		}
+		return "", err
+	}
+	if !connectorPreconditionMatches(current, precondition) {
+		if current.Epoch != precondition.Generation {
+			return "", ErrEndpointGeneration
+		}
+		return "", ErrConnectorRevision
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM narthex_connectors WHERE slug=$1`, slug); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return current.Epoch, nil
 }
 
 func orEmpty(m map[string][]string) map[string][]string {
@@ -2724,7 +2993,7 @@ func (s *PgStore) CreateNamespace(ctx context.Context, ns Namespace) error {
 		ns.Revision = 1
 	}
 	if ns.Epoch == "" {
-		ns.Epoch = newEpoch()
+		ns.Epoch = newEndpointEpoch()
 	}
 	members := normalizedNamespaceAccounts(ns.Accounts)
 	if err := rejectPersonalAccountsTx(ctx, tx, members); err != nil {
@@ -2762,6 +3031,9 @@ func (s *PgStore) UpdateNamespace(ctx context.Context, update Namespace, precond
 		return Namespace{}, err
 	}
 	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, update.Slug); err != nil {
+		return Namespace{}, err
+	}
 	var currentGeneration string
 	var currentRevision int64
 	if err := tx.QueryRow(ctx, `SELECT epoch,revision FROM narthex_namespaces WHERE slug=$1 FOR UPDATE`, update.Slug).
@@ -2829,6 +3101,9 @@ func (s *PgStore) AddNamespaceAccount(ctx context.Context, slug, account string,
 		return Namespace{}, err
 	}
 	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, slug); err != nil {
+		return Namespace{}, err
+	}
 	var currentGeneration string
 	var currentRevision int64
 	if err := tx.QueryRow(ctx, `SELECT epoch,revision FROM narthex_namespaces WHERE slug=$1 FOR UPDATE`, slug).
@@ -2880,6 +3155,9 @@ func (s *PgStore) RemoveNamespaceAccount(ctx context.Context, slug, account stri
 		return Namespace{}, err
 	}
 	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, slug); err != nil {
+		return Namespace{}, err
+	}
 	var currentGeneration string
 	var currentRevision int64
 	if err := tx.QueryRow(ctx, `SELECT epoch,revision FROM narthex_namespaces WHERE slug=$1 FOR UPDATE`, slug).
@@ -2912,6 +3190,45 @@ WHERE namespace_slug=$1 AND account_name=$2`, slug, account)
 		return Namespace{}, err
 	}
 	return ns, nil
+}
+
+func (s *PgStore) RotateNamespaceTokens(ctx context.Context, slug string, precondition NamespacePrecondition, nextGeneration string) (Namespace, string, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Namespace{}, "", err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, slug); err != nil {
+		return Namespace{}, "", err
+	}
+	var currentGeneration string
+	var currentRevision int64
+	if err := tx.QueryRow(ctx, `SELECT epoch,revision FROM narthex_namespaces WHERE slug=$1 FOR UPDATE`, slug).
+		Scan(&currentGeneration, &currentRevision); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Namespace{}, "", ErrNamespaceNotFound
+		}
+		return Namespace{}, "", err
+	}
+	if precondition.Generation == "" || precondition.Revision < 1 ||
+		currentGeneration != precondition.Generation || currentRevision != precondition.Revision {
+		return Namespace{}, "", ErrNamespaceRevision
+	}
+	if nextGeneration == "" || nextGeneration == currentGeneration {
+		nextGeneration = newEndpointEpoch()
+	}
+	if _, err := tx.Exec(ctx, `
+UPDATE narthex_namespaces SET epoch=$2, revision=revision+1 WHERE slug=$1`, slug, nextGeneration); err != nil {
+		return Namespace{}, "", err
+	}
+	updated, err := loadNamespace(ctx, tx, slug)
+	if err != nil {
+		return Namespace{}, "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Namespace{}, "", err
+	}
+	return updated, currentGeneration, nil
 }
 
 func (s *PgStore) DeleteNamespace(ctx context.Context, slug string, precondition NamespacePrecondition) error {
@@ -3120,9 +3437,9 @@ func (s *PgStore) updateConnectionNamespaceTx(ctx context.Context, tx pgx.Tx, up
 	if current.OwnerSubject != "" && !sameManagerGrants(normalizedManagerGrants(update.ManagerGrants), []ConnectionNamespaceManagerGrant{{Subject: current.OwnerSubject}}) {
 		return ConnectionNamespace{}, errors.New("personal folders cannot delegate management")
 	}
-	label := strings.TrimSpace(update.Label)
-	if label == "" {
-		return ConnectionNamespace{}, errors.New("connection namespace label is required")
+	label, err := validateConnectionNamespaceLabel(update.Label)
+	if err != nil {
+		return ConnectionNamespace{}, err
 	}
 	grants := normalizedManagerGrants(update.ManagerGrants)
 	if current.Label == label && sameManagerGrants(current.ManagerGrants, grants) {
@@ -3231,7 +3548,7 @@ SELECT EXISTS(
 		return err
 	}
 	if inUse {
-		return ErrConnectionNamespaceInUse
+		return ErrConnectionNamespaceInUseByClients
 	}
 	// Revoked client registrations have no delivery authority. Remove their
 	// inert historical grant before deleting the namespace so an older
@@ -3278,7 +3595,7 @@ WHERE slug IN (
 	}
 	if _, err := tx.Exec(ctx, `
 UPDATE narthex_connectors
-SET tools=tools - $1, approval=approval - $1
+SET tools=tools - $1, approval=approval - $1, revision=revision+1
 WHERE tools ? $1 OR approval ? $1`, account); err != nil {
 		return err
 	}
@@ -3439,7 +3756,7 @@ INSERT INTO narthex_account_member_credentials
 	(account_name, subject, incarnation_id, access_token, refresh_token, bearer_token, updated_at)
 SELECT name, $2, incarnation_id, $4, $5, $6, $7
 FROM narthex_accounts
-WHERE name=$1 AND incarnation_id=$3
+WHERE name=$1 AND incarnation_id=$3 AND member_credentials = TRUE AND connection_scope <> 'personal'
 ON CONFLICT (account_name, subject) DO UPDATE SET
 	incarnation_id=EXCLUDED.incarnation_id, access_token=EXCLUDED.access_token,
 	refresh_token=EXCLUDED.refresh_token, bearer_token=EXCLUDED.bearer_token,
@@ -3459,4 +3776,16 @@ func (s *PgStore) DeleteMemberCredential(ctx context.Context, account, subject s
 	_, err := s.pool.Exec(ctx, `
 DELETE FROM narthex_account_member_credentials WHERE account_name=$1 AND subject=$2`, account, subject)
 	return err
+}
+
+func (s *PgStore) DeleteAccountMemberCredentials(ctx context.Context, account string) (int, error) {
+	tag, err := s.pool.Exec(ctx, `
+DELETE FROM narthex_account_member_credentials WHERE account_name=$1`, account)
+	return int(tag.RowsAffected()), err
+}
+
+func (s *PgStore) DeleteSubjectMemberCredentials(ctx context.Context, subject string) (int, error) {
+	tag, err := s.pool.Exec(ctx, `
+DELETE FROM narthex_account_member_credentials WHERE subject=$1`, subject)
+	return int(tag.RowsAffected()), err
 }

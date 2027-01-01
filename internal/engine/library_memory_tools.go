@@ -364,6 +364,9 @@ func registerMCPClientMemoryTools(s *server.MCPServer, store LibraryMemoryStore,
 		if err != nil {
 			return mcp.NewToolResultError("invalid memory proposal"), nil
 		}
+		if !expiresAt.IsZero() && !reviewAfter.IsZero() && !reviewAfter.Before(expiresAt) {
+			return mcp.NewToolResultError("invalid memory proposal"), nil
+		}
 		if !validLibraryMemoryKind(strings.ToLower(strings.TrimSpace(input.Kind))) {
 			return mcp.NewToolResultError("invalid memory proposal"), nil
 		}

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -273,10 +274,12 @@ var (
 	ErrLibrarySkillNotFound              = errors.New("library skill not found")
 	ErrLibrarySkillExists                = errors.New("library skill already exists")
 	ErrLibrarySkillVersionNotFound       = errors.New("library skill version not found")
+	ErrLibrarySkillVersionConflict       = errors.New("library skill changed before the update could be saved")
 	ErrLibrarySkillDraftNotFound         = errors.New("library skill draft not found")
 	ErrLibraryBindingNotFound            = errors.New("library skill binding not found")
 	ErrLibraryArtifactNotFound           = errors.New("library artifact not found")
 	ErrLibraryArtifactVersionNotFound    = errors.New("library artifact version not found")
+	ErrLibraryArtifactVersionConflict    = errors.New("library artifact changed before the update could be saved")
 	ErrLibraryArtifactGrantNotFound      = errors.New("library artifact grant not found")
 	ErrLibraryArtifactGrantExists        = errors.New("library artifact already has a live grant for that agent surface")
 	ErrLibraryBindingGenerationExhausted = errors.New("library skill binding generation is exhausted")
@@ -699,6 +702,10 @@ type LibraryArtifactGrant struct {
 	// A live grant has no revocation timestamp. omitempty does not omit a
 	// zero-valued time.Time, which would otherwise look revoked to API clients.
 	RevokedAt time.Time `json:"revokedAt,omitzero"`
+	// RequireHead asks CreateLibraryArtifactGrant to verify atomically under
+	// the store's artifact lock that ArtifactVersionID is still the artifact's
+	// latest (head) version. It is a write precondition, never persisted.
+	RequireHead bool `json:"-"`
 }
 
 // LibraryPublicationCandidate is the sole Engine response suitable for the
@@ -785,12 +792,13 @@ type ArtifactDraftGeneration struct {
 // administrator. The store re-reads the head under its own lock and refuses
 // to append an image to a text artifact.
 type LibraryHumanImageArtifactVersionCreateRequest struct {
-	ArtifactID string
-	Image      libraryArtifactImageCanonical
-	AltText    string
-	CreatedBy  string
-	Changelog  string
-	Provenance *LibraryVersionProvenance
+	ArtifactID              string
+	Image                   libraryArtifactImageCanonical
+	AltText                 string
+	CreatedBy               string
+	Changelog               string
+	Provenance              *LibraryVersionProvenance
+	ExpectedLatestVersionID string
 }
 
 func newLibrarySkillID() string           { return "libsk_" + newEpoch() }
@@ -881,12 +889,30 @@ func ResolveLibraryCapabilities(requested, bindingCeiling, runtimeGranted []stri
 	return out
 }
 
+func hasUnsafeLibrarySingleLine(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029'
+	}) >= 0
+}
+
+func hasUnsafeLibraryMultiline(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool {
+		return r == 0 || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' || (unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t')
+	}) >= 0
+}
+
 func validateLibrarySkill(skill LibrarySkill) error {
-	if strings.TrimSpace(skill.Name) == "" || len(skill.Name) > libraryMaxNameBytes {
+	if strings.TrimSpace(skill.Name) == "" || len(skill.Name) > libraryMaxNameBytes || !utf8.ValidString(skill.Name) {
 		return fmt.Errorf("skill name is required and must be at most %d bytes", libraryMaxNameBytes)
 	}
-	if len(skill.Description) > libraryMaxDescriptionBytes {
+	if hasUnsafeLibrarySingleLine(skill.Name) {
+		return errors.New("skill name must not contain control or hidden formatting characters")
+	}
+	if len(skill.Description) > libraryMaxDescriptionBytes || !utf8.ValidString(skill.Description) {
 		return fmt.Errorf("skill description must be at most %d bytes", libraryMaxDescriptionBytes)
+	}
+	if hasUnsafeLibraryMultiline(skill.Description) {
+		return errors.New("skill description must not contain control or hidden formatting characters")
 	}
 	if skill.Slug == "" || !librarySlugPattern.MatchString(skill.Slug) {
 		return fmt.Errorf("invalid skill slug")
@@ -903,6 +929,9 @@ func validateLibrarySkillVersion(version LibrarySkillVersion) error {
 	}
 	if strings.TrimSpace(version.Content) == "" {
 		return errors.New("skill content is required")
+	}
+	if !utf8.ValidString(version.Content) || strings.ContainsRune(version.Content, 0) {
+		return errors.New("skill content must be valid UTF-8 without NUL bytes")
 	}
 	if _, err := normalizeLibraryCapabilities(version.RequestedCapabilities); err != nil {
 		return err
@@ -944,6 +973,9 @@ func validateLibraryVersionProvenance(provenance *LibraryVersionProvenance) erro
 func validateLibraryChangelog(changelog string) error {
 	if len(changelog) > libraryMaxChangelogBytes || !utf8.ValidString(changelog) {
 		return fmt.Errorf("changelog must be valid UTF-8 of at most %d bytes", libraryMaxChangelogBytes)
+	}
+	if hasUnsafeLibraryMultiline(changelog) {
+		return errors.New("changelog must not contain control or hidden formatting characters")
 	}
 	return nil
 }
@@ -1112,8 +1144,8 @@ func validateLibraryBinding(binding LibrarySkillBinding) error {
 	if binding.SkillID == "" || !validLibraryScopeKind(binding.ScopeKind) || strings.TrimSpace(binding.ScopeID) == "" {
 		return errors.New("skill id, scope kind, and scope id are required")
 	}
-	if len(binding.ScopeID) > libraryMaxOpaqueRefBytes {
-		return fmt.Errorf("scope id must be at most %d bytes", libraryMaxOpaqueRefBytes)
+	if len(binding.ScopeID) > libraryMaxOpaqueRefBytes || !utf8.ValidString(binding.ScopeID) || hasUnsafeLibrarySingleLine(binding.ScopeID) {
+		return fmt.Errorf("scope id must be valid UTF-8 without control or hidden formatting characters and at most %d bytes", libraryMaxOpaqueRefBytes)
 	}
 	if binding.Mode != LibraryBindingModePin && binding.Mode != LibraryBindingModeTrack {
 		return fmt.Errorf("invalid binding mode %q", binding.Mode)
@@ -1146,7 +1178,9 @@ func validateLibraryEvaluation(evaluation LibrarySkillEvaluation) error {
 	if evaluation.SkillID == "" || evaluation.SkillVersionID == "" || strings.TrimSpace(evaluation.Evaluator) == "" {
 		return errors.New("skill id, skill version id, and evaluator are required")
 	}
-	if len(evaluation.Evaluator) > libraryMaxNameBytes || len(evaluation.Summary) > libraryMaxDescriptionBytes || evaluation.Score < 0 || evaluation.Score > 100 {
+	if len(evaluation.Evaluator) > libraryMaxNameBytes || !utf8.ValidString(evaluation.Evaluator) || hasUnsafeLibrarySingleLine(evaluation.Evaluator) ||
+		len(evaluation.Summary) > libraryMaxDescriptionBytes || !utf8.ValidString(evaluation.Summary) || hasUnsafeLibraryMultiline(evaluation.Summary) ||
+		evaluation.Score < 0 || evaluation.Score > 100 {
 		return errors.New("invalid evaluation")
 	}
 	if err := validateLibraryDigest("evidence", evaluation.EvidenceDigest, true); err != nil {
@@ -1448,6 +1482,7 @@ func normalizedLibraryArtifactGrant(grant LibraryArtifactGrant) (LibraryArtifact
 	if err := validateLibraryArtifactGrant(grant); err != nil {
 		return LibraryArtifactGrant{}, err
 	}
+	grant.RequireHead = false
 	if grant.CreatedAt.IsZero() {
 		grant.CreatedAt = time.Now().UTC()
 	}

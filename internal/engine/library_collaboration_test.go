@@ -37,12 +37,12 @@ func exerciseCollaboration(t *testing.T, library LibraryStore, store LibraryColl
 			}
 		})
 	}
-	admin := LibraryCollaborationActor{Kind: "admin", Ref: "usr_owner"}
+	admin := LibraryCollaborationActor{Kind: "admin", Ref: "usr_owner", DisplayName: "Ada Lovelace"}
 	call := func(actor LibraryCollaborationActor, req LibraryCollaborationRequest) (LibraryCollaborationResult, error) {
 		req.ArtifactID = a.ID
 		return store.Collaborate(ctx, actor, req)
 	}
-	grant, err := call(admin, LibraryCollaborationRequest{Operation: "grant", Kind: "guest", Label: "Design reviewer", Role: "edit"})
+	grant, err := call(admin, LibraryCollaborationRequest{Operation: "grant", Kind: "guest", Label: "Design reviewer", Role: "view"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,8 +50,22 @@ func exerciseCollaboration(t *testing.T, library LibraryStore, store LibraryColl
 		t.Fatal("missing one-time capability")
 	}
 	guest := LibraryCollaborationActor{Kind: "capability", Ref: grant.Grant.ID, Token: grant.Token}
+	// Non-admins cannot update grants; upgrading the active guest grant in-place
+	// preserves its capability token and lifts its role immediately.
+	if _, err = call(guest, LibraryCollaborationRequest{Operation: "update_grant", GrantID: grant.Grant.ID, Role: "edit"}); !errors.Is(err, ErrCollaborationForbidden) {
+		t.Fatal("guest updated own grant", err)
+	}
+	futureExpiry := time.Now().UTC().Add(48 * time.Hour)
+	updatedGrant, err := call(admin, LibraryCollaborationRequest{Operation: "update_grant", GrantID: grant.Grant.ID, Role: "edit", ExpiresAt: &futureExpiry})
+	if err != nil || updatedGrant.Grant == nil || updatedGrant.Grant.Role != "edit" || updatedGrant.Grant.ExpiresAt == nil {
+		t.Fatalf("update_grant role+expiry=%+v err=%v", updatedGrant, err)
+	}
+	clearedExpiry, err := call(admin, LibraryCollaborationRequest{Operation: "update_grant", GrantID: grant.Grant.ID, ClearExpiry: true})
+	if err != nil || clearedExpiry.Grant == nil || clearedExpiry.Grant.Role != "edit" || clearedExpiry.Grant.ExpiresAt != nil {
+		t.Fatalf("update_grant clearExpiry=%+v err=%v", clearedExpiry, err)
+	}
 	read, err := call(guest, LibraryCollaborationRequest{Operation: "read"})
-	if err != nil || read.Version.Body != first.Body || read.Role != "edit" || read.Version.CreatedBy != "" {
+	if err != nil || read.Version.Body != first.Body || read.Role != "edit" || read.Version.CreatedBy != "" || read.ExpiresAt != nil {
 		t.Fatalf("read=%+v err=%v", read, err)
 	}
 	if _, err = call(LibraryCollaborationActor{Kind: "capability", Ref: grant.Grant.ID, Token: strings.Repeat("x", 43)}, LibraryCollaborationRequest{Operation: "read"}); !errors.Is(err, ErrCollaborationUnavailable) {
@@ -126,12 +140,64 @@ func exerciseCollaboration(t *testing.T, library LibraryStore, store LibraryColl
 	if read.Version.Version != 2 || read.Threads[0].Version != 1 || read.Threads[0].ResolvedAt == nil {
 		t.Fatalf("live read=%+v", read)
 	}
-	if _, err = call(admin, LibraryCollaborationRequest{Operation: "grant", Kind: "subject", Recipient: "usr_commenter", Label: "Commenter", Role: "comment"}); err != nil {
+	// A grant covers the current and later versions, never what came before it.
+	if len(read.Versions) != 0 {
+		t.Fatalf("guest saw the version timeline=%+v", read.Versions)
+	}
+	if older, err := call(guest, LibraryCollaborationRequest{Operation: "version", VersionID: first.ID}); !errors.Is(err, ErrCollaborationForbidden) || older.Version != nil {
+		t.Fatalf("guest read an older version=%+v err=%v", older, err)
+	}
+	read, err = call(admin, LibraryCollaborationRequest{Operation: "read"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(read.Versions) != 2 || read.Versions[0].Version != 2 || read.Versions[1].Version != 1 || read.Versions[1].ID != first.ID {
+		t.Fatalf("version timeline=%+v", read.Versions)
+	}
+	older, err := call(admin, LibraryCollaborationRequest{Operation: "version", VersionID: first.ID})
+	if err != nil || older.Version == nil || older.Version.ID != first.ID || older.Version.Body != first.Body || older.Version.CreatedBy != "" {
+		t.Fatalf("version read=%+v err=%v", older, err)
+	}
+	if _, err = call(admin, LibraryCollaborationRequest{Operation: "version", VersionID: "missing_ver"}); !errors.Is(err, ErrCollaborationUnavailable) {
+		t.Fatalf("missing version read err=%v", err)
+	}
+	// Admin actions attribute to DisplayName rather than opaque Ref.
+	if _, err = call(admin, LibraryCollaborationRequest{Operation: "comment", RequestID: "admin-comment", VersionID: read.Version.ID, Body: "Owner note"}); err != nil {
+		t.Fatal(err)
+	}
+	afterAdminComment, err := call(admin, LibraryCollaborationRequest{Operation: "read"})
+	if err != nil || len(afterAdminComment.Threads) != 2 || afterAdminComment.Threads[1].Comments[0].Author != "Ada Lovelace" {
+		t.Fatalf("admin display name attribution=%+v err=%v", afterAdminComment.Threads, err)
+	}
+	if _, err = call(admin, LibraryCollaborationRequest{Operation: "comment", RequestID: "null-quote", VersionID: read.Version.ID, Quote: "Version\x00two", Body: "Bad quote"}); !errors.Is(err, ErrCollaborationInvalid) {
+		t.Fatalf("null byte quote accepted err=%v", err)
+	}
+	for _, tc := range []struct {
+		id   string
+		body string
+	}{
+		{id: "edit-empty", body: ""},
+		{id: "edit-whitespace", body: "   \n\t  "},
+		{id: "edit-null", body: "hello\x00world"},
+	} {
+		if _, err = call(admin, LibraryCollaborationRequest{Operation: "edit", RequestID: tc.id, VersionID: read.Version.ID, ExpectedDigest: read.Version.Digest, Body: tc.body}); !errors.Is(err, ErrCollaborationInvalid) {
+			t.Fatalf("%s accepted err=%v, want ErrCollaborationInvalid", tc.id, err)
+		}
+	}
+	afterBadEdit, err := call(admin, LibraryCollaborationRequest{Operation: "read"})
+	if err != nil || afterBadEdit.Version == nil || afterBadEdit.Version.ID != read.Version.ID {
+		t.Fatalf("rejected edit changed head version: %+v err=%v", afterBadEdit.Version, err)
+	}
+	subjectGrant, err := call(admin, LibraryCollaborationRequest{Operation: "grant", Kind: "subject", Recipient: "usr_commenter", Label: "Commenter", Role: "comment"})
+	if err != nil {
 		t.Fatal(err)
 	}
 	subject := LibraryCollaborationActor{Kind: "subject", Ref: "usr_commenter"}
 	if _, err = call(subject, LibraryCollaborationRequest{Operation: "edit", RequestID: "forbidden-edit"}); !errors.Is(err, ErrCollaborationForbidden) {
 		t.Fatal("commenter edited", err)
+	}
+	if _, err = call(subject, LibraryCollaborationRequest{Operation: "version", VersionID: first.ID}); !errors.Is(err, ErrCollaborationForbidden) {
+		t.Fatal("member read an older version", err)
 	}
 	listed, err := store.CollaborationArtifacts(ctx, subject)
 	if err != nil || len(listed) != 1 || listed[0].ArtifactID != a.ID {
@@ -153,6 +219,21 @@ func exerciseCollaboration(t *testing.T, library LibraryStore, store LibraryColl
 	}
 	if _, err = call(admin, LibraryCollaborationRequest{Operation: "revoke", GrantID: grant.Grant.ID}); err != nil {
 		t.Fatal(err)
+	}
+	if _, err = call(admin, LibraryCollaborationRequest{Operation: "update_grant", GrantID: grant.Grant.ID, Role: "view"}); !errors.Is(err, ErrCollaborationConflict) {
+		t.Fatalf("updated revoked grant err=%v", err)
+	}
+	if _, err = call(admin, LibraryCollaborationRequest{Operation: "revoke", GrantID: subjectGrant.Grant.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if pg, ok := store.(*PgStore); ok {
+		var count int
+		if err = pg.pool.QueryRow(ctx, `SELECT count(*) FROM narthex_library_collaboration_principals WHERE artifact_id=$1 AND principal_hash=$2`, a.ID, collaborationPrincipal(subject)).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 0 {
+			t.Fatalf("revoked subject principal index remained count=%d", count)
+		}
 	}
 	if _, err = call(guest, comment); !errors.Is(err, ErrCollaborationUnavailable) {
 		t.Fatal("revoked retry succeeded", err)
@@ -249,5 +330,110 @@ func TestLibraryCollaborationPersistenceAndRollback(t *testing.T) {
 	read, err := restarted.Collaborate(ctx, guest, LibraryCollaborationRequest{Operation: "read", ArtifactID: a.ID})
 	if err != nil || read.Version.ID != v.ID {
 		t.Fatal("failed save mutated state", err)
+	}
+}
+
+func TestLibraryCollaborationReceiptRingEvictionAndGrantChurn(t *testing.T) {
+	now := time.Now().UTC()
+	artifact := LibraryArtifact{ID: "libart_ring", Title: "Busy doc"}
+	v1 := LibraryArtifactVersion{ID: "libver_1", ArtifactID: artifact.ID, Version: 1, Format: LibraryArtifactFormatMarkdown, Body: "Body", Digest: "d1", CreatedAt: now}
+	admin := LibraryCollaborationActor{Kind: "admin", Ref: "usr_owner", DisplayName: "Owner"}
+	state := libraryCollaborationState{
+		Threads: []LibraryCollaborationThread{{ID: "th_1", VersionID: v1.ID, Version: 1}},
+	}
+	for i := 0; i < maxCollaborationReceipts; i++ {
+		state.Receipts = append(state.Receipts, libraryCollaborationReceipt{Key: "old-" + string(rune('a'+(i%26))), Digest: "d"})
+	}
+	req := LibraryCollaborationRequest{Operation: "resolve", ArtifactID: artifact.ID, RequestID: "after-cap", ThreadID: "th_1", Resolved: true}
+	if _, _, changed, err := applyCollaboration(&state, artifact, []LibraryArtifactVersion{v1}, admin, req, now); err != nil || !changed {
+		t.Fatalf("receipt cap bricked collaboration: changed=%v err=%v", changed, err)
+	}
+	if len(state.Receipts) != maxCollaborationReceipts {
+		t.Fatalf("receipts length=%d want %d", len(state.Receipts), maxCollaborationReceipts)
+	}
+	// Replay of the newly appended receipt still succeeds.
+	replayed, _, changed, err := applyCollaboration(&state, artifact, []LibraryArtifactVersion{v1}, admin, req, now)
+	if err != nil || changed || !replayed.Replayed {
+		t.Fatalf("recent receipt replay failed: replayed=%+v changed=%v err=%v", replayed, changed, err)
+	}
+
+	// Revoked grants do not exhaust the active grant limit and prune once stored grants exceed cap.
+	revokedAt := now.Add(-time.Minute)
+	state.Grants = make([]libraryCollaborationGrantRecord, 0, maxCollaborationStoredGrants)
+	for i := 0; i < maxCollaborationStoredGrants; i++ {
+		state.Grants = append(state.Grants, libraryCollaborationGrantRecord{
+			LibraryCollaborationGrant: LibraryCollaborationGrant{ID: "old", ArtifactID: artifact.ID, Kind: "guest", Label: "Old", Role: "view", RevokedAt: &revokedAt},
+		})
+	}
+	created, _, changed, err := applyCollaboration(&state, artifact, []LibraryArtifactVersion{v1}, admin, LibraryCollaborationRequest{
+		Operation: "grant", ArtifactID: artifact.ID, Kind: "guest", Label: "Fresh guest", Role: "comment",
+	}, now)
+	if err != nil || !changed || created.Grant == nil {
+		t.Fatalf("grant after revoked churn failed: created=%+v changed=%v err=%v", created, changed, err)
+	}
+	if len(state.Grants) != maxCollaborationStoredGrants {
+		t.Fatalf("stored grants=%d want %d", len(state.Grants), maxCollaborationStoredGrants)
+	}
+}
+
+// Display names can change or repeat, so the record keeps stable actor IDs,
+// and readers never see them.
+func TestLibraryCollaborationRecordsStableActors(t *testing.T) {
+	now := time.Now().UTC()
+	artifact := LibraryArtifact{ID: "libart_actor", Title: "Doc"}
+	versions := []LibraryArtifactVersion{{ID: "libver_1", ArtifactID: artifact.ID, Version: 1, Format: LibraryArtifactFormatMarkdown, Body: "Body", Digest: "d1", CreatedAt: now}}
+	admin := LibraryCollaborationActor{Kind: "admin", Ref: "usr_owner", DisplayName: "Sam"}
+	state := libraryCollaborationState{}
+	apply := func(req LibraryCollaborationRequest) LibraryCollaborationResult {
+		t.Helper()
+		result, _, _, err := applyCollaboration(&state, artifact, versions, admin, req, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	grant := apply(LibraryCollaborationRequest{Operation: "grant", Kind: "guest", Label: "Guest", Role: "view"}).Grant
+	apply(LibraryCollaborationRequest{Operation: "update_grant", GrantID: grant.ID, Role: "edit"})
+	apply(LibraryCollaborationRequest{Operation: "revoke", GrantID: grant.ID})
+	if g := state.Grants[0]; g.CreatedBy != "usr_owner" || g.UpdatedBy != "usr_owner" || g.RevokedBy != "usr_owner" {
+		t.Fatalf("grant actors=%q %q %q", g.CreatedBy, g.UpdatedBy, g.RevokedBy)
+	}
+	apply(LibraryCollaborationRequest{Operation: "comment", RequestID: "c1", VersionID: "libver_1", Body: "Note"})
+	threadID := state.Threads[0].ID
+	apply(LibraryCollaborationRequest{Operation: "resolve", RequestID: "r1", ThreadID: threadID, Resolved: true})
+	if thread := state.Threads[0]; thread.Comments[0].AuthorRef != "usr_owner" || thread.ResolvedByRef != "usr_owner" || thread.Comments[0].Author != "Sam" || thread.ResolvedBy != "Sam" {
+		t.Fatalf("thread actors=%+v", thread)
+	}
+	read, err := json.Marshal(apply(LibraryCollaborationRequest{Operation: "read"}))
+	if err != nil || strings.Contains(string(read), "usr_owner") || state.Threads[0].Comments[0].AuthorRef != "usr_owner" {
+		t.Fatalf("read exposed or erased actor IDs: %s err=%v", read, err)
+	}
+	apply(LibraryCollaborationRequest{Operation: "resolve", RequestID: "r2", ThreadID: threadID})
+	if thread := state.Threads[0]; thread.ResolvedBy != "" || thread.ResolvedByRef != "" {
+		t.Fatalf("reopened thread kept its resolver=%+v", thread)
+	}
+}
+
+func TestFileStoreCollaborationArtifactsSortedOrder(t *testing.T) {
+	store := newLibraryFileStore(t)
+	ctx := context.Background()
+	admin := LibraryCollaborationActor{Kind: "admin", Ref: "usr_owner"}
+	first, _ := collaborationFixture(t, store)
+	second, _ := collaborationFixture(t, store)
+	// Grant in reverse ID order to confirm deterministic ascending sort (PgStore parity).
+	ids := []string{first.ID, second.ID}
+	if ids[0] < ids[1] {
+		ids[0], ids[1] = ids[1], ids[0]
+	}
+	for _, id := range ids {
+		if _, err := store.Collaborate(ctx, admin, LibraryCollaborationRequest{
+			Operation: "grant", ArtifactID: id, Kind: "subject", Recipient: "usr_sorted", Label: "Member", Role: "view",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listed, err := store.CollaborationArtifacts(ctx, LibraryCollaborationActor{Kind: "subject", Ref: "usr_sorted"})
+	if err != nil || len(listed) != 2 || !(listed[0].ArtifactID < listed[1].ArtifactID) {
+		t.Fatalf("unsorted CollaborationArtifacts=%+v err=%v", listed, err)
 	}
 }

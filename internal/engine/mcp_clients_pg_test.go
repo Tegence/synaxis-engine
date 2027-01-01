@@ -488,3 +488,21 @@ func TestPgStoreMCPClientReplaceSignIn(t *testing.T) {
 		_, _ = store.pool.Exec(ctx, `DELETE FROM narthex_mcp_clients WHERE id=$1`, id)
 	}
 }
+
+func TestPgStoreMCPClientNameValidationParity(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set TEST_DATABASE_URL to run the Postgres MCP client integration test")
+	}
+	ctx := context.Background()
+	store, err := NewPgStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("NewPgStore: %v", err)
+	}
+	defer store.Close()
+	suffix := newPgFixtureSuffix()
+	t.Cleanup(func() {
+		_, _ = store.pool.Exec(ctx, `DELETE FROM narthex_mcp_clients WHERE subject=$1`, "usr_name_"+suffix)
+	})
+	assertMCPClientNameValidationContract(t, store, suffix)
+}

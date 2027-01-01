@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"sort"
 	"strings"
@@ -627,4 +628,303 @@ func TestLibraryMemoryConsoleReviewFreshnessPreviewPaginationAndForget(t *testin
 	if _, err := store.LibraryMemoryVersions(ctx, memoryID); !errors.Is(err, ErrLibraryMemoryNotFound) {
 		t.Fatalf("forgotten console memory versions error=%v", err)
 	}
+}
+
+func TestLibraryMemoryConsoleFilterHeaderAndReviewCountAcrossPages(t *testing.T) {
+	ctx := context.Background()
+	mux, token, store := newLibraryConsole(t)
+	client := createMemoryTestClient(t, store, "Filtered memory", "usr_filtered_memory")
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	futureExpiry := now.Add(24 * time.Hour)
+	pastExpiry := now.Add(-10 * time.Minute)
+	pastReview := now.Add(-5 * time.Minute)
+	futureReview := now.Add(12 * time.Hour)
+
+	createAt := func(id, content string, ts time.Time) (LibraryMemory, LibraryMemoryVersion) {
+		t.Helper()
+		mem, ver, err := store.CreateLibraryMemoryWithInitialVersion(ctx, LibraryMemory{
+			ID: id, Kind: LibraryMemoryKindFact, State: LibraryMemoryStateProposed,
+			Trust: LibraryMemoryTrustHumanConfirmed, AgentSurfaceID: client.ID,
+			CreatedBy: "owner", CreatedAt: ts,
+		}, LibraryMemoryVersion{Content: content, CreatedBy: "owner", CreatedAt: ts})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mem, ver
+	}
+
+	// Place review-needed memories at older timestamps so they sit past page 1
+	// when unfiltered limit=2 is requested.
+	proposedMem, _ := createAt("libmem_f_proposed", "Older proposed memory", now.Add(-60*time.Minute))
+	disputedMem, disputedVer := createAt("libmem_f_disputed", "Older disputed memory", now.Add(-50*time.Minute))
+	if _, err := store.ReviewLibraryMemory(ctx, disputedMem.ID, LibraryMemoryReview{
+		MemoryVersionID: disputedVer.ID, State: LibraryMemoryStateDisputed, Trust: LibraryMemoryTrustHumanConfirmed,
+		ReviewedBy: "owner", ReviewedAt: now.Add(-49 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reviewDueMem, reviewDueVer := createAt("libmem_f_due", "Active memory with overdue review", now.Add(-45*time.Minute))
+	if _, err := store.ReviewLibraryMemory(ctx, reviewDueMem.ID, LibraryMemoryReview{
+		MemoryVersionID: reviewDueVer.ID, State: LibraryMemoryStateActive, Trust: LibraryMemoryTrustWorkspaceApproved,
+		ReviewAfter: &pastReview, ExpiresAt: &futureExpiry, ReviewedBy: "owner", ReviewedAt: now.Add(-44 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	expiredMem, expiredVer := createAt("libmem_f_expired", "Explicitly expired", now.Add(-40*time.Minute))
+	if _, err := store.ReviewLibraryMemory(ctx, expiredMem.ID, LibraryMemoryReview{
+		MemoryVersionID: expiredVer.ID, State: LibraryMemoryStateExpired, Trust: LibraryMemoryTrustHumanConfirmed,
+		ReviewedBy: "owner", ReviewedAt: now.Add(-39 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	elapsedActiveMem, elapsedActiveVer := createAt("libmem_f_elapsed", "Clock-expired active", now.Add(-35*time.Minute))
+	if _, err := store.ReviewLibraryMemory(ctx, elapsedActiveMem.ID, LibraryMemoryReview{
+		MemoryVersionID: elapsedActiveVer.ID, State: LibraryMemoryStateActive, Trust: LibraryMemoryTrustHumanConfirmed,
+		ExpiresAt: &pastExpiry, ReviewedBy: "owner", ReviewedAt: now.Add(-34 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	activeNewest1, activeNewest1Ver := createAt("libmem_f_active1", "Newest active 1", now.Add(-10*time.Minute))
+	if _, err := store.ReviewLibraryMemory(ctx, activeNewest1.ID, LibraryMemoryReview{
+		MemoryVersionID: activeNewest1Ver.ID, State: LibraryMemoryStateActive, Trust: LibraryMemoryTrustWorkspaceApproved,
+		ReviewAfter: &futureReview, ExpiresAt: &futureExpiry, ReviewedBy: "owner", ReviewedAt: now.Add(-9 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	activeNewest2, activeNewest2Ver := createAt("libmem_f_active2", "Newest active 2", now.Add(-5*time.Minute))
+	if _, err := store.ReviewLibraryMemory(ctx, activeNewest2.ID, LibraryMemoryReview{
+		MemoryVersionID: activeNewest2Ver.ID, State: LibraryMemoryStateActive, Trust: LibraryMemoryTrustWorkspaceApproved,
+		ReviewedBy: "owner", ReviewedAt: now.Add(-4 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	supersededMem, supersededVer := createAt("libmem_f_superseded", "Superseded memory", now.Add(-3*time.Minute))
+	if _, err := store.ReviewLibraryMemory(ctx, supersededMem.ID, LibraryMemoryReview{
+		MemoryVersionID: supersededVer.ID, State: LibraryMemoryStateSuperseded, Trust: LibraryMemoryTrustHumanConfirmed,
+		SupersededByMemoryID: activeNewest2.ID, ReviewedBy: "owner", ReviewedAt: now.Add(-2 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unfiltered page of size 1 still reports the exact store-wide review count (3).
+	recAll, rowsAll := doLibraryConsoleList(t, mux, token, "/api/library/memories", map[string]string{
+		libraryConsolePageLimitHeader: "1",
+	})
+	if recAll.Code != http.StatusOK || len(rowsAll) != 1 {
+		t.Fatalf("unfiltered status=%d rows=%v", recAll.Code, rowsAll)
+	}
+	if got := recAll.Header().Get(libraryConsolePageReviewCountHeader); got != "3" {
+		t.Fatalf("unfiltered review count=%q, want 3", got)
+	}
+	if !strings.Contains(strings.Join(recAll.Header().Values("Vary"), ","), libraryConsolePageFilterHeader) {
+		t.Fatalf("Vary missing %s: %v", libraryConsolePageFilterHeader, recAll.Header().Values("Vary"))
+	}
+
+	// Paginate filter=review with limit=2 across all pages.
+	collectFilter := func(filter string) ([]string, string) {
+		t.Helper()
+		var ids []string
+		cursor := ""
+		reviewCount := ""
+		for pageNum := 0; pageNum < 20; pageNum++ {
+			headers := map[string]string{
+				libraryConsolePageLimitHeader:  "2",
+				libraryConsolePageFilterHeader: filter,
+			}
+			if cursor != "" {
+				headers[libraryConsolePageCursorHeader] = cursor
+			}
+			rec, rows := doLibraryConsoleList(t, mux, token, "/api/library/memories", headers)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("filter=%s page=%d status=%d body=%s", filter, pageNum, rec.Code, rec.Body)
+			}
+			reviewCount = rec.Header().Get(libraryConsolePageReviewCountHeader)
+			for _, row := range rows {
+				ids = append(ids, row["id"].(string))
+			}
+			cursor = rec.Header().Get(libraryConsolePageNextCursorHeader)
+			if cursor == "" {
+				break
+			}
+		}
+		return ids, reviewCount
+	}
+
+	reviewIDs, reviewCount := collectFilter("review")
+	wantReview := []string{reviewDueMem.ID, disputedMem.ID, proposedMem.ID}
+	if reviewCount != "3" || strings.Join(reviewIDs, ",") != strings.Join(wantReview, ",") {
+		t.Fatalf("filter=review ids=%v count=%q, want ids=%v count=3", reviewIDs, reviewCount, wantReview)
+	}
+
+	activeIDs, activeReviewCount := collectFilter("active")
+	wantActive := []string{activeNewest2.ID, activeNewest1.ID, reviewDueMem.ID}
+	if activeReviewCount != "3" || strings.Join(activeIDs, ",") != strings.Join(wantActive, ",") {
+		t.Fatalf("filter=active ids=%v count=%q, want ids=%v count=3", activeIDs, activeReviewCount, wantActive)
+	}
+
+	historyIDs, historyReviewCount := collectFilter("history")
+	wantHistory := []string{supersededMem.ID, elapsedActiveMem.ID, expiredMem.ID}
+	if historyReviewCount != "3" || strings.Join(historyIDs, ",") != strings.Join(wantHistory, ",") {
+		t.Fatalf("filter=history ids=%v count=%q, want ids=%v count=3", historyIDs, historyReviewCount, wantHistory)
+	}
+
+	// Reject invalid filter header values.
+	for _, bad := range []string{"unknown", "all", " review"} {
+		rec, _ := doLibraryConsoleList(t, mux, token, "/api/library/memories", map[string]string{
+			libraryConsolePageFilterHeader: bad,
+		})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid filter %q status=%d, want 400", bad, rec.Code)
+		}
+	}
+
+	// CORS exposes both new headers.
+	optReq := httptest.NewRequest(http.MethodOptions, "/api/library/memories", nil)
+	optRec := httptest.NewRecorder()
+	mux.ServeHTTP(optRec, optReq)
+	if optRec.Code != http.StatusNoContent ||
+		!strings.Contains(optRec.Header().Get("Access-Control-Allow-Headers"), libraryConsolePageFilterHeader) ||
+		!strings.Contains(optRec.Header().Get("Access-Control-Expose-Headers"), libraryConsolePageReviewCountHeader) {
+		t.Fatalf("CORS headers allow=%q expose=%q", optRec.Header().Get("Access-Control-Allow-Headers"), optRec.Header().Get("Access-Control-Expose-Headers"))
+	}
+}
+
+func TestLibraryMemoryConsoleReviewClearFreshnessAndRejectExpiredActivation(t *testing.T) {
+	ctx := context.Background()
+	mux, token, store := newLibraryConsole(t)
+	client := createMemoryTestClient(t, store, "Freshness clear", "usr_freshness_clear")
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	pastReview := now.Add(-15 * time.Minute)
+	pastExpiry := now.Add(-5 * time.Minute)
+
+	dueMem, dueVer, err := store.CreateLibraryMemoryWithInitialVersion(ctx, LibraryMemory{
+		Kind: LibraryMemoryKindDecision, State: LibraryMemoryStateProposed, Trust: LibraryMemoryTrustHumanConfirmed,
+		AgentSurfaceID: client.ID, CreatedBy: "owner",
+	}, LibraryMemoryVersion{Content: "Confirm overdue review cleanly.", CreatedBy: "owner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReviewLibraryMemory(ctx, dueMem.ID, LibraryMemoryReview{
+		MemoryVersionID: dueVer.ID, State: LibraryMemoryStateActive, Trust: LibraryMemoryTrustWorkspaceApproved,
+		ReviewAfter: &pastReview, ReviewedBy: "owner", ReviewedAt: now.Add(-20 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Contradictory flags are rejected.
+	badBody, _ := json.Marshal(map[string]any{
+		"memoryVersionId":  dueVer.ID,
+		"state":            LibraryMemoryStateActive,
+		"trust":            LibraryMemoryTrustWorkspaceApproved,
+		"reviewAfter":      now.Add(time.Hour),
+		"clearReviewAfter": true,
+	})
+	if rec, _ := doJSON(t, mux, token, http.MethodPost, "/api/library/memories/"+dueMem.ID+"/review", string(badBody)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("contradictory reviewAfter status=%d body=%s", rec.Code, rec.Body)
+	}
+
+	// Past reviewAfter on activation is rejected.
+	pastReviewBody, _ := json.Marshal(map[string]any{
+		"memoryVersionId": dueVer.ID,
+		"state":           LibraryMemoryStateActive,
+		"trust":           LibraryMemoryTrustWorkspaceApproved,
+		"reviewAfter":     pastReview,
+	})
+	if rec, _ := doJSON(t, mux, token, http.MethodPost, "/api/library/memories/"+dueMem.ID+"/review", string(pastReviewBody)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("past reviewAfter status=%d body=%s", rec.Code, rec.Body)
+	}
+
+	// Clearing reviewAfter resolves the review-due state and drops review count to 0.
+	clearBody, _ := json.Marshal(map[string]any{
+		"memoryVersionId":  dueVer.ID,
+		"state":            LibraryMemoryStateActive,
+		"trust":            LibraryMemoryTrustWorkspaceApproved,
+		"clearReviewAfter": true,
+	})
+	rec, reviewed := doJSON(t, mux, token, http.MethodPost, "/api/library/memories/"+dueMem.ID+"/review", string(clearBody))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clearReviewAfter status=%d body=%s", rec.Code, rec.Body)
+	}
+	if _, hasReviewAfter := reviewed["reviewAfter"]; hasReviewAfter {
+		t.Fatalf("reviewAfter was not cleared: %v", reviewed)
+	}
+	listRec, reviewRows := doLibraryConsoleList(t, mux, token, "/api/library/memories", map[string]string{
+		libraryConsolePageFilterHeader: "review",
+	})
+	if listRec.Code != http.StatusOK || len(reviewRows) != 0 || listRec.Header().Get(libraryConsolePageReviewCountHeader) != "0" {
+		t.Fatalf("cleared review-due still in review queue: status=%d rows=%v count=%q", listRec.Code, reviewRows, listRec.Header().Get(libraryConsolePageReviewCountHeader))
+	}
+
+	// An already-expired memory cannot be approved without clearing or extending expiresAt.
+	expiredMem, expiredVer, err := store.CreateLibraryMemoryWithInitialVersion(ctx, LibraryMemory{
+		Kind: LibraryMemoryKindFact, State: LibraryMemoryStateProposed, Trust: LibraryMemoryTrustHumanConfirmed,
+		AgentSurfaceID: client.ID, CreatedBy: "owner", ExpiresAt: pastExpiry,
+	}, LibraryMemoryVersion{Content: "Already expired memory.", CreatedBy: "owner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	approveExpiredBody, _ := json.Marshal(map[string]any{
+		"memoryVersionId": expiredVer.ID,
+		"state":           LibraryMemoryStateActive,
+		"trust":           LibraryMemoryTrustWorkspaceApproved,
+	})
+	if rec, _ := doJSON(t, mux, token, http.MethodPost, "/api/library/memories/"+expiredMem.ID+"/review", string(approveExpiredBody)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("activating expired memory without clearing expiresAt status=%d body=%s", rec.Code, rec.Body)
+	}
+	clearExpiryBody, _ := json.Marshal(map[string]any{
+		"memoryVersionId": expiredVer.ID,
+		"state":           LibraryMemoryStateActive,
+		"trust":           LibraryMemoryTrustWorkspaceApproved,
+		"clearExpiresAt":  true,
+	})
+	clearRec, cleared := doJSON(t, mux, token, http.MethodPost, "/api/library/memories/"+expiredMem.ID+"/review", string(clearExpiryBody))
+	if clearRec.Code != http.StatusOK {
+		t.Fatalf("activating with clearExpiresAt status=%d body=%s", clearRec.Code, clearRec.Body)
+	}
+	if _, hasExpires := cleared["expiresAt"]; hasExpires {
+		t.Fatalf("expiresAt was not cleared: %v", cleared)
+	}
+}
+
+// checkLibraryMemoryStaleReview is the shared store contract: a decision taken
+// from a stale card must not reverse one recorded since it was read.
+func checkLibraryMemoryStaleReview(t *testing.T, store LibraryMemoryStore, clientID string) {
+	t.Helper()
+	ctx := context.Background()
+	memory, version, err := store.CreateLibraryMemoryWithInitialVersion(ctx, LibraryMemory{
+		Kind: LibraryMemoryKindFact, State: LibraryMemoryStateProposed, Trust: LibraryMemoryTrustHumanConfirmed,
+		AgentSurfaceID: clientID, CreatedBy: "owner",
+	}, LibraryMemoryVersion{Content: "Two admins read this.", CreatedBy: "owner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := memory.UpdatedAt
+	review := LibraryMemoryReview{
+		MemoryVersionID: version.ID, ExpectedUpdatedAt: &seen, State: LibraryMemoryStateDisputed,
+		Trust: LibraryMemoryTrustHumanConfirmed, ReviewedBy: "first", ReviewedAt: seen.Add(time.Second),
+	}
+	if _, err := store.ReviewLibraryMemory(ctx, memory.ID, review); err != nil {
+		t.Fatalf("first decision: %v", err)
+	}
+	review.State, review.ReviewedBy = LibraryMemoryStateActive, "second"
+	if _, err := store.ReviewLibraryMemory(ctx, memory.ID, review); !errors.Is(err, ErrLibraryMemoryVersionConflict) {
+		t.Fatalf("stale decision error = %v, want a conflict", err)
+	}
+	if stored, _ := store.LibraryMemory(ctx, memory.ID); stored.State != LibraryMemoryStateDisputed || stored.ReviewedBy != "first" {
+		t.Fatalf("stale decision changed the memory: %+v", stored)
+	}
+	// Older callers send no precondition and keep working.
+	review.ExpectedUpdatedAt = nil
+	if _, err := store.ReviewLibraryMemory(ctx, memory.ID, review); err != nil {
+		t.Fatalf("decision without a precondition: %v", err)
+	}
+}
+
+func TestFileLibraryMemoryStaleReviewConflicts(t *testing.T) {
+	store, err := LoadFileStore(t.TempDir() + "/store.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := createMemoryTestClient(t, store, "Stale review", "usr_stale_review")
+	checkLibraryMemoryStaleReview(t, store, client.ID)
 }

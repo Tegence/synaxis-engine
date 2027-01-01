@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -33,7 +34,7 @@ import (
 )
 
 func main() {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+	slog.SetDefault(newLogger(os.Stderr, os.Getenv("K_SERVICE") != ""))
 	rootCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := runEngine(rootCtx); err != nil && !errors.Is(err, context.Canceled) {
@@ -295,6 +296,7 @@ func runEngine(rootCtx context.Context) error {
 	as.SetResourceProjectionReady(gw.ProjectionReady)
 	as.SetHostedConsentAuthorizer(gw.AuthorizeMCPConsent)
 	as.SetHostedConsentReplacer(gw.ReplaceMCPConsent)
+	as.SetHostedConsentInspector(gw.InspectMCPConsent)
 	// Self-hosted Engines have the same subject-bound delivery model, with their
 	// established local administrator as the single durable identity. This keeps
 	// a personal connection private even when Claude or Codex connects directly
@@ -369,6 +371,12 @@ func runEngine(rootCtx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("invalid linked-account OAuth configuration")
 	}
+	managedMCPOAuth, err := engine.NewManagedMCPOAuth(os.Getenv("MANAGED_MCP_OAUTH_CONFIG"), consoleURL)
+	if err != nil {
+		return fmt.Errorf("invalid managed MCP OAuth configuration")
+	}
+	gw.SetManagedMCPOAuth(managedMCPOAuth)
+	conn.SetManagedMCPOAuth(managedMCPOAuth)
 	browserSignIn, err := engine.NewBrowserSignInService(os.Getenv("BROWSER_SIGN_IN_CONFIG"), store)
 	if err != nil {
 		return fmt.Errorf("invalid browser sign-in configuration")
@@ -387,10 +395,12 @@ func runEngine(rootCtx context.Context) error {
 	consoleOptions := []engine.ConsoleOption{
 		engine.WithBrowserSignIn(browserSignIn),
 		engine.WithLinkedAccountOAuth(accountOAuth),
+		engine.WithManagedMCPOAuth(managedMCPOAuth),
 		engine.WithAdminToken(adminToken),
 		engine.WithLocalAdminAuth(localAdminAuth),
 		engine.WithTrustProxyHeaders(trustProxyHeaders),
 		engine.WithOAuthRevoker(as.RevokeAll),
+		engine.WithOAuthApps(as),
 		// Workload clients get short-lived, resource-bound tokens brokered by
 		// the Platform service actor; the AS re-checks the client binding
 		// through the same authorizer RequireAuth uses before it signs.
@@ -439,7 +449,7 @@ func runEngine(rootCtx context.Context) error {
 	}
 	// Every request is routed and authorized against an endpoint projection
 	// no more than a second behind changes made through another instance.
-	httpServer := newEngineHTTPServer(port, engine.WithRequestObservability(gw.WithFreshProjection(mux)))
+	httpServer := newEngineHTTPServer(port, engine.WithRequestObservability(engine.WithRoomForRequests(gw.WithFreshProjection(mux))))
 	listener, err := net.Listen("tcp", httpServer.Addr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", httpServer.Addr, err)
@@ -593,6 +603,9 @@ func registerLegacyAdminRoutes(
 		return
 	}
 
+	// The callback finishes only in the browser that entered the password.
+	const connectCookie = "synaxis_admin_connect"
+
 	// GET /admin/connect?name=&label=&group=&url=&password= bounces the
 	// browser to the upstream's OAuth; the callback stores + aggregates.
 	mux.HandleFunc("/admin/connect", func(w http.ResponseWriter, r *http.Request) {
@@ -607,17 +620,25 @@ func registerLegacyAdminRoutes(
 			http.Error(w, "name and url required", http.StatusBadRequest)
 			return
 		}
-		authURL, err := conn.StartConnect(r.Context(), name, q.Get("label"), q.Get("group"), url, issuer+"/admin/oauth/callback", nil)
+		start, err := conn.StartConnect(r.Context(), "", name, q.Get("label"), q.Get("group"), url, issuer+"/admin/oauth/callback", nil)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
-		http.Redirect(w, r, authURL, http.StatusFound)
+		http.SetCookie(w, &http.Cookie{
+			Name: connectCookie, Value: start.State, Path: "/admin/oauth/callback", MaxAge: 600,
+			HttpOnly: true, Secure: strings.HasPrefix(issuer, "https://"), SameSite: http.SameSiteLaxMode,
+		})
+		http.Redirect(w, r, start.AuthorizeURL, http.StatusFound)
 	})
 	mux.HandleFunc("/admin/oauth/callback", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		if e := q.Get("error"); e != "" {
 			http.Error(w, "oauth error: "+e, http.StatusBadRequest)
+			return
+		}
+		if cookie, err := r.Cookie(connectCookie); err != nil || cookie.Value == "" || cookie.Value != q.Get("state") {
+			http.Error(w, "connect failed: finish in the browser that started it", http.StatusForbidden)
 			return
 		}
 		name, n, err := conn.FinishConnect(r.Context(), q.Get("state"), q.Get("code"))
@@ -980,3 +1001,22 @@ const tokenFormHTML = `<!doctype html><html><head><meta name=viewport content="w
 <label>Console password</label><input name=password type=password>
 <button>Connect</button>
 </form></body></html>`
+
+// newLogger writes one JSON object a line. On Cloud Run the level goes under
+// `severity`, the key Cloud Logging reads it from, so that a search for errors
+// finds the Engine's; everywhere else it stays slog's `level`.
+func newLogger(w io.Writer, cloudRun bool) *slog.Logger {
+	if !cloudRun {
+		return slog.New(slog.NewJSONHandler(w, nil))
+	}
+	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+		if level, ok := a.Value.Any().(slog.Level); ok && len(groups) == 0 && a.Key == slog.LevelKey {
+			name := level.String()
+			if level == slog.LevelWarn {
+				name = "WARNING"
+			}
+			return slog.String("severity", name)
+		}
+		return a
+	}}))
+}

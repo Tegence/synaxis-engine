@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPrivateToolPayloadsRequireSignedInspectionAndNeverDelegateDecisions(t *testing.T) {
@@ -47,7 +48,8 @@ func TestPrivateToolPayloadsRequireSignedInspectionAndNeverDelegateDecisions(t *
 		t.Fatalf("inspection=%d %s", read.Code, read.Body)
 	}
 	metadata := request("usr_admin", "admin", http.MethodPost, "/control/v1/work-inspection", `{"kind":"call","id":"1"}`, "")
-	if metadata.Code != http.StatusOK || metadata.Body.String() != "{\"inspectionRequired\":true}\n" {
+	var callMeta workInspectionMetadata
+	if metadata.Code != http.StatusOK || json.Unmarshal(metadata.Body.Bytes(), &callMeta) != nil || !callMeta.InspectionRequired || callMeta.RecordedAt == nil || strings.Contains(metadata.Body.String(), "PRIVATE-") {
 		t.Fatalf("metadata=%d %s", metadata.Code, metadata.Body)
 	}
 	replay := request("usr_admin", "admin", http.MethodPost, "/api/logs/1/replay", "{}", "")
@@ -73,7 +75,7 @@ func TestPrivateToolPayloadsRequireSignedInspectionAndNeverDelegateDecisions(t *
 				if row.CanDecide == nil || *row.CanDecide {
 					t.Fatal("inspection delegated personal decision")
 				}
-				if event == "" && (!row.InspectionRequired || row.Args != nil || row.DecisionNote != "") {
+				if event == "" && (!row.InspectionRequired || row.Args != nil || row.DecisionNote != "" || row.AccountName != "") {
 					t.Fatal("private approval leaked")
 				}
 				if event != "" && row.Args["secret"] != "PRIVATE-ARG" {
@@ -312,5 +314,178 @@ func TestBrowserApprovalRemainsPrivateOnSharedConnection(t *testing.T) {
 	decided := request("usr_member", "operator", "POST", "/api/approvals/"+call.ID+"/approve", "")
 	if decided.Code != 200 {
 		t.Fatalf("owner cannot decide: %d %s", decided.Code, decided.Body)
+	}
+}
+
+func TestInspectionExcludedSubjectsAssertionValidation(t *testing.T) {
+	verifier, key, now := newActorVerifier(t)
+	tooMany := make([]string, 101)
+	for i := range tooMany {
+		tooMany[i] = "agt_" + string(rune('a'+(i%26))) + "_" + string(rune('a'+(i/26)))
+	}
+	for _, tc := range []struct {
+		name     string
+		role     string
+		method   string
+		path     string
+		excluded string
+		wantOK   bool
+	}{
+		{"admin approvals", "admin", http.MethodGet, "/api/approvals", "agt_one,agt_two", true},
+		{"owner metadata probe", "owner", http.MethodPost, "/control/v1/work-inspection", "agt_one", true},
+		{"operator refused", "operator", http.MethodGet, "/api/approvals", "agt_one", false},
+		{"service refused", "service", http.MethodGet, "/api/approvals", "agt_one", false},
+		{"other route refused", "admin", http.MethodGet, "/api/servers", "agt_one", false},
+		{"single log refused", "admin", http.MethodGet, "/api/logs/1", "agt_one", false},
+		{"duplicate refused", "admin", http.MethodGet, "/api/approvals", "agt_one,agt_one", false},
+		{"empty segment refused", "admin", http.MethodGet, "/api/approvals", "agt_one,,agt_two", false},
+		{"invalid id refused", "admin", http.MethodGet, "/api/approvals", "agt bad", false},
+		{"over 100 refused", "admin", http.MethodGet, "/api/approvals", strings.Join(tooMany, ","), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := actorClaimsForTest(now, tc.method, tc.path, nil)
+			claims.Role = tc.role
+			if tc.role == "service" {
+				claims.UserID = platformServiceActorID
+			}
+			claims.InspectionExcludedSubjects = tc.excluded
+			_, err := verifier.VerifyRequest(actorRequest(tc.method, tc.path, nil, signActorAssertionForTest(t, key, claims)))
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("got err=%v, wantOK=%v", err, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestApprovalsInspectionExclusionsAndCapability(t *testing.T) {
+	mux, store, _, key, now, _, _ := hostedNamespaceConsole(t)
+	ctx := t.Context()
+	folder, err := store.CreateConnectionNamespace(ctx, ConnectionNamespace{Label: "Member private", CreatedBy: "usr_member", OwnerSubject: "usr_member"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Create(ctx, Account{Name: "personal_exc", URL: "https://invalid.example/mcp", ConnectionScope: ConnectionScopePersonal, OwnerSubject: "usr_member", ConnectionNamespaceID: folder.ID, AuthMode: "token", BearerToken: "secret"}); err != nil {
+		t.Fatal(err)
+	}
+	personal, _ := store.Account("personal_exc")
+	shared, _ := store.Account("team_notion")
+
+	request := func(method, path, body, event, excluded string) *httptest.ResponseRecorder {
+		claims := actorClaimsForTest(now, method, path, []byte(body))
+		claims.UserID = "usr_admin"
+		claims.Role = "admin"
+		claims.InspectionEventID = event
+		claims.InspectionExcludedSubjects = excluded
+		r := actorRequest(method, path, []byte(body), signActorAssertionForTest(t, key, claims))
+		r.Header.Set("Authorization", "Bearer machine-token")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		return w
+	}
+
+	// /control/v1/meta advertises work-inspection-exclusions.
+	metaClaims := actorClaimsForTest(now, http.MethodGet, "/control/v1/meta", nil)
+	metaClaims.UserID = platformServiceActorID
+	metaClaims.Role = "service"
+	metaReq := actorRequest(http.MethodGet, "/control/v1/meta", nil, signActorAssertionForTest(t, key, metaClaims))
+	metaReq.Header.Set("Authorization", "Bearer machine-token")
+	metaRec := httptest.NewRecorder()
+	mux.ServeHTTP(metaRec, metaReq)
+	if metaRec.Code != http.StatusOK || !strings.Contains(metaRec.Body.String(), `"work-inspection-exclusions"`) {
+		t.Fatalf("meta missing work-inspection-exclusions: %d %s", metaRec.Code, metaRec.Body)
+	}
+
+	// Seed one excluded pending personal approval and one excluded terminal shared-connection approval.
+	excludedPending := PendingCall{
+		ID: "excluded_pending", Account: personal.Name, AccountIncarnationID: personal.IncarnationID, AccountRevision: personal.Revision,
+		ConnectionNamespaceID: personal.ConnectionNamespaceID, CallerSubject: "agt_protected", Tool: "send_mail", Status: ApprovalPending,
+		Args: map[string]any{"body": "EXCLUDED-PENDING-SECRET"}, DecisionNote: "EXCLUDED-NOTE",
+	}
+	if err := store.LogPending(ctx, excludedPending); err != nil {
+		t.Fatal(err)
+	}
+	created := now.Add(-2 * time.Minute)
+	past := now.Add(-time.Minute)
+	excludedTerminal := PendingCall{
+		ID: "excluded_expired", TS: created, Account: shared.Name, AccountIncarnationID: shared.IncarnationID, AccountRevision: shared.Revision,
+		ConnectionNamespaceID: shared.ConnectionNamespaceID, CallerSubject: "agt_protected", Tool: "post_note", Status: ApprovalPending,
+		ExpiresAt: &past,
+		Args:      map[string]any{"body": "EXCLUDED-TERMINAL-SECRET"}, DecisionNote: "EXCLUDED-TERMINAL-NOTE",
+		EndpointKind: "connector", EndpointGeneration: "gen_1", RequestEnded: true,
+	}
+	if err := store.LogPending(ctx, excludedTerminal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ExpirePending(ctx, excludedTerminal.ID, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Only excluded private approvals exist.
+	onlyExcluded := request(http.MethodPost, "/control/v1/work-inspection", `{"kind":"approvals","id":"pending"}`, "", "agt_protected")
+	var metaOnly workInspectionMetadata
+	if onlyExcluded.Code != http.StatusOK || json.Unmarshal(onlyExcluded.Body.Bytes(), &metaOnly) != nil {
+		t.Fatalf("only excluded meta=%d %s", onlyExcluded.Code, onlyExcluded.Body)
+	}
+	if metaOnly.InspectionRequired || !metaOnly.ExcludedPrivate {
+		t.Fatalf("want inspectionRequired=false excludedPrivate=true, got %+v", metaOnly)
+	}
+
+	// Without exclusions, backward-compatible answer reports inspectionRequired=true, excludedPrivate=false.
+	noExcl := request(http.MethodPost, "/control/v1/work-inspection", `{"kind":"approvals","id":"pending"}`, "", "")
+	var metaNoExcl workInspectionMetadata
+	if noExcl.Code != http.StatusOK || json.Unmarshal(noExcl.Body.Bytes(), &metaNoExcl) != nil || !metaNoExcl.InspectionRequired || metaNoExcl.ExcludedPrivate {
+		t.Fatalf("no exclusion meta=%d %s", noExcl.Code, noExcl.Body)
+	}
+
+	// Add an inspectable private approval.
+	inspectable := PendingCall{
+		ID: "inspectable_pending", Account: personal.Name, AccountIncarnationID: personal.IncarnationID, AccountRevision: personal.Revision,
+		ConnectionNamespaceID: personal.ConnectionNamespaceID, CallerSubject: "agt_regular", Tool: "read_mail", Status: ApprovalPending,
+		Args: map[string]any{"query": "INSPECTABLE-SECRET"}, DecisionNote: "INSPECTABLE-NOTE",
+	}
+	if err := store.LogPending(ctx, inspectable); err != nil {
+		t.Fatal(err)
+	}
+
+	both := request(http.MethodPost, "/control/v1/work-inspection", `{"kind":"approvals","id":"pending"}`, "", "agt_protected")
+	var metaBoth workInspectionMetadata
+	if both.Code != http.StatusOK || json.Unmarshal(both.Body.Bytes(), &metaBoth) != nil {
+		t.Fatalf("both meta=%d %s", both.Code, both.Body)
+	}
+	if !metaBoth.InspectionRequired || !metaBoth.ExcludedPrivate {
+		t.Fatalf("want inspectionRequired=true excludedPrivate=true, got %+v", metaBoth)
+	}
+
+	// GET /api/approvals with InspectionEventID + InspectionExcludedSubjects unredacts only inspectable rows.
+	listed := request(http.MethodGet, "/api/approvals", "", "aev_recorded", "agt_protected")
+	if listed.Code != http.StatusOK {
+		t.Fatalf("approvals=%d %s", listed.Code, listed.Body)
+	}
+	var rows []PendingCall
+	if err := json.Unmarshal(listed.Body.Bytes(), &rows); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]PendingCall{}
+	for _, row := range rows {
+		seen[row.ID] = row
+	}
+	for _, id := range []string{"excluded_pending", "excluded_expired"} {
+		row, ok := seen[id]
+		if !ok {
+			t.Fatalf("missing row %s", id)
+		}
+		if row.Args != nil || row.DecisionNote != "" || row.ArgsDigest != "" {
+			t.Fatalf("excluded row %s leaked data: %+v", id, row)
+		}
+		if row.CanDecide == nil || *row.CanDecide {
+			t.Fatalf("excluded row %s delegated decision", id)
+		}
+		if row.InspectionRequired || !row.InspectionExcluded {
+			t.Fatalf("excluded row %s flags wrong: required=%v excluded=%v", id, row.InspectionRequired, row.InspectionExcluded)
+		}
+	}
+	inspRow, ok := seen["inspectable_pending"]
+	if !ok || inspRow.Args["query"] != "INSPECTABLE-SECRET" || inspRow.InspectionExcluded || inspRow.InspectionRequired {
+		t.Fatalf("inspectable row wrong: %+v", inspRow)
 	}
 }

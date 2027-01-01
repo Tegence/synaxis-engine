@@ -208,8 +208,10 @@ func TestConnectorAPI501WithoutConnectorStore(t *testing.T) {
 	for _, req := range []struct{ method, path string }{
 		{http.MethodGet, "/api/connectors"},
 		{http.MethodPost, "/api/connectors"},
+		{http.MethodGet, "/api/connectors/x"},
 		{http.MethodPut, "/api/connectors/x"},
 		{http.MethodDelete, "/api/connectors/x"},
+		{http.MethodPost, "/api/connectors/x/rotate-tokens"},
 	} {
 		rec, got := doJSON(t, mux, tok, req.method, req.path, `{}`)
 		if rec.Code != http.StatusNotImplemented {
@@ -707,5 +709,256 @@ func TestEndpointListsComputeStatsFromOneSnapshot(t *testing.T) {
 	}
 	if !bytes.Equal(rec.Body.Bytes(), wantBody.Bytes()) {
 		t.Fatalf("endpoint list differs from the per-item computation:\n got: %s\nwant: %s", rec.Body, wantBody.String())
+	}
+}
+
+func TestConnectorCASRotationAndResurrectionPrevention(t *testing.T) {
+	mux, tok, g := newConnectorConsole(t, map[string][]string{
+		"linear": {"get_issue", "save_issue"},
+		"notion": {"search"},
+	})
+	var revoked []string
+	g.SetTokenEpochRevoker(func(path, epoch string) {
+		revoked = append(revoked, path+"@"+epoch)
+	})
+
+	// Create connector — receives generation and revision 1.
+	rec, created := doJSON(t, mux, tok, http.MethodPost, "/api/connectors",
+		`{"label":"Sales Ops","tools":{"linear":["get_issue","save_issue"]},"approval":{"linear":["save_issue"]},"record":true,"redact":["(?i)secret"]}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST = %d %s", rec.Code, rec.Body)
+	}
+	gen1, _ := created["generation"].(string)
+	if gen1 == "" || created["revision"] != float64(1) {
+		t.Fatalf("created generation/revision = %q / %v, want non-empty / 1", gen1, created["revision"])
+	}
+
+	// GET /api/connectors/{slug} returns live connector with generation and revision.
+	rec, fetched := doJSON(t, mux, tok, http.MethodGet, "/api/connectors/sales_ops", "")
+	if rec.Code != http.StatusOK || fetched["generation"] != gen1 || fetched["revision"] != float64(1) {
+		t.Fatalf("GET /api/connectors/sales_ops = %d %v", rec.Code, fetched)
+	}
+	rec, _ = doJSON(t, mux, tok, http.MethodGet, "/api/connectors/missing", "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET unknown connector = %d, want 404", rec.Code)
+	}
+
+	// PUT with matching CAS bumps revision to 2 and preserves generation.
+	rec, updated := doJSON(t, mux, tok, http.MethodPut, "/api/connectors/sales_ops",
+		fmt.Sprintf(`{"label":"Sales Ops v2","generation":%q,"revision":1}`, gen1))
+	if rec.Code != http.StatusOK || updated["generation"] != gen1 || updated["revision"] != float64(2) {
+		t.Fatalf("PUT rev1->2 = %d %v", rec.Code, updated)
+	}
+
+	// Stale revision PUT fails with 409 Conflict and preserves v2 label.
+	rec, _ = doJSON(t, mux, tok, http.MethodPut, "/api/connectors/sales_ops",
+		fmt.Sprintf(`{"label":"Stale","generation":%q,"revision":1}`, gen1))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("stale PUT = %d, want 409 (body %s)", rec.Code, rec.Body)
+	}
+
+	// No-op PUT with matching revision stays at revision 2.
+	rec, noop := doJSON(t, mux, tok, http.MethodPut, "/api/connectors/sales_ops",
+		fmt.Sprintf(`{"label":"Sales Ops v2","generation":%q,"revision":2}`, gen1))
+	if rec.Code != http.StatusOK || noop["revision"] != float64(2) {
+		t.Fatalf("no-op PUT = %d %v", rec.Code, noop)
+	}
+
+	// Rotate tokens with missing or stale precondition fails with 409.
+	rec, _ = doJSON(t, mux, tok, http.MethodPost, "/api/connectors/sales_ops/rotate-tokens", `{}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("rotate without precondition = %d, want 409", rec.Code)
+	}
+	rec, _ = doJSON(t, mux, tok, http.MethodPost, "/api/connectors/sales_ops/rotate-tokens",
+		fmt.Sprintf(`{"generation":%q,"revision":1}`, gen1))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("rotate with stale revision = %d, want 409", rec.Code)
+	}
+
+	// Rotate tokens with matching CAS rotates epoch, bumps revision, preserves
+	// tools/approvals/guardrails, updates live ConnectorEpoch, and revokes old epoch.
+	rec, rotated := doJSON(t, mux, tok, http.MethodPost, "/api/connectors/sales_ops/rotate-tokens",
+		fmt.Sprintf(`{"generation":%q,"revision":2}`, gen1))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rotate-tokens = %d %s", rec.Code, rec.Body)
+	}
+	gen2, _ := rotated["generation"].(string)
+	if gen2 == "" || gen2 == gen1 || rotated["revision"] != float64(3) {
+		t.Fatalf("rotated generation/revision = %q / %v, want != %q / 3", gen2, rotated["revision"], gen1)
+	}
+	if rotated["label"] != "Sales Ops v2" || rotated["record"] != true || rotated["exposedTools"] != float64(2) {
+		t.Fatalf("rotate-tokens lost config: %v", rotated)
+	}
+	if liveEpoch, ok := g.ConnectorEpoch("sales_ops"); !ok || liveEpoch != gen2 {
+		t.Fatalf("live ConnectorEpoch = (%q, %v), want (%q, true)", liveEpoch, ok, gen2)
+	}
+	if len(revoked) != 1 || revoked[0] != "/mcp/sales_ops@"+gen1 {
+		t.Fatalf("revoked = %v, want [/mcp/sales_ops@%s]", revoked, gen1)
+	}
+
+	// DELETE with stale generation fails with 409; DELETE with current CAS succeeds.
+	rec, _ = doJSON(t, mux, tok, http.MethodDelete, "/api/connectors/sales_ops",
+		fmt.Sprintf(`{"generation":%q,"revision":3}`, gen1))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("stale-generation DELETE = %d, want 409", rec.Code)
+	}
+	rec, _ = doJSON(t, mux, tok, http.MethodDelete, "/api/connectors/sales_ops",
+		fmt.Sprintf(`{"generation":%q,"revision":3}`, gen2))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("CAS DELETE = %d %s", rec.Code, rec.Body)
+	}
+	if len(revoked) != 2 || revoked[1] != "/mcp/sales_ops@"+gen2 {
+		t.Fatalf("revoked after delete = %v", revoked)
+	}
+
+	// Direct Gateway.UpdateConnector on a deleted connector MUST NOT resurrect it
+	// or revive its revoked epoch.
+	if _, err := g.UpdateConnector(context.Background(), VirtualConnector{
+		Slug:  "sales_ops",
+		Label: "Ghost",
+		Epoch: gen1,
+		Tools: map[string][]string{"linear": {"get_issue"}},
+	}, nil); !errors.Is(err, ErrConnectorNotFound) {
+		t.Fatalf("UpdateConnector after delete = %v, want ErrConnectorNotFound", err)
+	}
+	if _, ok := g.ConnectorEpoch("sales_ops"); ok {
+		t.Fatal("deleted connector was resurrected into live Gateway")
+	}
+}
+
+func TestEndpointBundleRotateTokens(t *testing.T) {
+	mux, tok, g := newConnectorConsole(t, map[string][]string{
+		"linear": {"get_issue"},
+		"notion": {"search"},
+	})
+	var revoked []string
+	g.SetTokenEpochRevoker(func(path, epoch string) {
+		revoked = append(revoked, path+"@"+epoch)
+	})
+
+	rec, created := doJSON(t, mux, tok, http.MethodPost, "/api/endpoints",
+		`{"label":"Team Bundle","slug":"team_bundle","members":["linear","notion"]}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/endpoints = %d %s", rec.Code, rec.Body)
+	}
+	gen1, _ := created["generation"].(string)
+	if gen1 == "" || created["revision"] != float64(1) {
+		t.Fatalf("created bundle generation/revision = %q / %v", gen1, created["revision"])
+	}
+
+	// Stale revision rejected with 409.
+	rec, _ = doJSON(t, mux, tok, http.MethodPost, "/api/endpoints/team_bundle/rotate-tokens",
+		fmt.Sprintf(`{"generation":%q,"revision":9}`, gen1))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("stale bundle rotate = %d, want 409", rec.Code)
+	}
+
+	// Valid CAS rotates epoch, bumps revision, preserves members, revokes old epoch.
+	rec, rotated := doJSON(t, mux, tok, http.MethodPost, "/api/endpoints/team_bundle/rotate-tokens",
+		fmt.Sprintf(`{"generation":%q,"revision":1}`, gen1))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bundle rotate-tokens = %d %s", rec.Code, rec.Body)
+	}
+	gen2, _ := rotated["generation"].(string)
+	if gen2 == "" || gen2 == gen1 || rotated["revision"] != float64(2) {
+		t.Fatalf("rotated bundle generation/revision = %q / %v", gen2, rotated["revision"])
+	}
+	if liveEpoch, ok := g.ConnectorEpoch("team_bundle"); !ok || liveEpoch != gen2 {
+		t.Fatalf("live bundle ConnectorEpoch = (%q, %v), want (%q, true)", liveEpoch, ok, gen2)
+	}
+	if len(revoked) != 1 || revoked[0] != "/mcp/team_bundle@"+gen1 {
+		t.Fatalf("revoked = %v, want [/mcp/team_bundle@%s]", revoked, gen1)
+	}
+	if members, _ := rotated["members"].([]any); len(members) != 2 {
+		t.Fatalf("bundle members lost on rotate: %v", rotated["members"])
+	}
+}
+
+func TestConnectorPersonalAccountRejectionReturnsConflict(t *testing.T) {
+	ctx := context.Background()
+	fs, err := LoadFileStore(filepath.Join(t.TempDir(), "accounts.json"))
+	if err != nil {
+		t.Fatalf("file store: %v", err)
+	}
+	personalNS, err := fs.CreateConnectionNamespace(ctx, ConnectionNamespace{
+		ID:           "cn_personal",
+		Slug:         "personal-alice",
+		Label:        "Alice Personal",
+		OwnerSubject: "usr_alice",
+	})
+	if err != nil {
+		t.Fatalf("create personal namespace: %v", err)
+	}
+	if err := fs.Upsert(ctx, Account{
+		Name:                  "alice_mail",
+		Label:                 "Alice Mail",
+		URL:                   "http://unused",
+		AuthMode:              "token",
+		BearerToken:           "t",
+		ConnectionNamespaceID: personalNS.ID,
+		ConnectionScope:       ConnectionScopePersonal,
+		OwnerSubject:          "usr_alice",
+	}); err != nil {
+		t.Fatalf("upsert personal account: %v", err)
+	}
+	g := NewGateway(fs, server.NewMCPServer("test", "0.0.0", server.WithToolCapabilities(true)))
+	api := NewConsoleAPI(fs, g, nil, "pw", "test-secret", "https://engine.example", "http://localhost:3000", "")
+	mux := http.NewServeMux()
+	api.Routes(mux)
+	tok := api.signToken()
+
+	rec, _ := doJSON(t, mux, tok, http.MethodPost, "/api/connectors",
+		`{"label":"Leaky","tools":{"alice_mail":["send"]}}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("POST personal account = %d, want 409 (body %s)", rec.Code, rec.Body)
+	}
+}
+
+func TestAccountDeletionBumpsConnectorRevision(t *testing.T) {
+	ctx := context.Background()
+	fs, err := LoadFileStore(filepath.Join(t.TempDir(), "accounts.json"))
+	if err != nil {
+		t.Fatalf("file store: %v", err)
+	}
+	if err := fs.Upsert(ctx, Account{Name: "linear", URL: "http://unused", AuthMode: "token", BearerToken: "t"}); err != nil {
+		t.Fatalf("upsert linear: %v", err)
+	}
+	if err := fs.Upsert(ctx, Account{Name: "notion", URL: "http://unused", AuthMode: "token", BearerToken: "t"}); err != nil {
+		t.Fatalf("upsert notion: %v", err)
+	}
+	g := NewGateway(fs, server.NewMCPServer("test", "0.0.0", server.WithToolCapabilities(true)))
+	created, err := g.CreateConnector(ctx, VirtualConnector{
+		Slug:  "ops",
+		Label: "Ops",
+		Tools: map[string][]string{"linear": {"get_issue"}, "notion": {"search"}},
+	})
+	if err != nil {
+		t.Fatalf("CreateConnector: %v", err)
+	}
+	acct, ok := fs.Account("linear")
+	if !ok {
+		t.Fatal("missing linear account")
+	}
+	if err := fs.Delete(ctx, acct.Name, acct.IncarnationID, acct.Revision); err != nil {
+		t.Fatalf("Delete linear: %v", err)
+	}
+	after, ok := fs.VirtualConnector(ctx, "ops")
+	if !ok {
+		t.Fatal("ops connector disappeared")
+	}
+	if after.Revision != created.Revision+1 {
+		t.Fatalf("connector revision after account delete = %d, want %d", after.Revision, created.Revision+1)
+	}
+	if _, hasLinear := after.Tools["linear"]; hasLinear {
+		t.Fatalf("deleted account remained in connector tools: %+v", after.Tools)
+	}
+	// Stale pre-deletion CAS edit fails closed with ErrConnectorRevision.
+	stale := ConnectorPrecondition{Generation: created.Epoch, Revision: created.Revision}
+	if _, err := g.UpdateConnector(ctx, VirtualConnector{
+		Slug:  "ops",
+		Label: "Stale Ops",
+		Tools: map[string][]string{"notion": {"search"}},
+	}, &stale); !errors.Is(err, ErrConnectorRevision) {
+		t.Fatalf("stale UpdateConnector after account delete = %v, want ErrConnectorRevision", err)
 	}
 }

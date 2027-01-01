@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -384,7 +385,7 @@ func (s *PgStore) backfillMCPClients(ctx context.Context) error {
 			if !errors.Is(err, ErrConnectionNamespaceNotFound) && !errors.Is(err, ErrMCPClientNamespaceSubject) {
 				return err
 			}
-			now := time.Now().UTC()
+			now := time.Now().UTC().Truncate(time.Microsecond)
 			if _, err := tx.Exec(ctx, `
 UPDATE narthex_mcp_clients
 SET status='revoked',epoch=$2,revision=GREATEST(revision,1)+1,
@@ -803,7 +804,11 @@ func (s *PgStore) UpdateMCPClient(ctx context.Context, update MCPClient, precond
 		return MCPClient{}, ErrMCPClientRevoked
 	}
 	name := strings.TrimSpace(update.Name)
-	if err := validateMCPClientName(name); err != nil {
+	if name != client.Name {
+		if err := validateMCPClientNameForWrite(name); err != nil {
+			return MCPClient{}, err
+		}
+	} else if err := validateMCPClientName(name); err != nil {
 		return MCPClient{}, err
 	}
 	if update.Subject != "" && strings.TrimSpace(update.Subject) != client.Subject {
@@ -1041,6 +1046,9 @@ RETURNING epoch,revision,updated_at`, client.ID, newEpoch()).Scan(&client.Epoch,
 		return MCPClient{}, err
 	}
 	client.OAuthClientID = ""
+	if err := s.revokeClientCollaborationsTx(ctx, tx, []string{client.ID}, "engine", client.UpdatedAt.UTC()); err != nil {
+		return MCPClient{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return MCPClient{}, err
 	}
@@ -1122,7 +1130,7 @@ func (s *PgStore) RevokeMCPClient(ctx context.Context, id, revokedBy string, pre
 		}
 		return client, nil
 	}
-	now := time.Now().UTC()
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	if err := tx.QueryRow(ctx, `
 UPDATE narthex_mcp_clients
 SET status='revoked',epoch=$2,revision=revision+1,updated_at=$3,revoked_at=$3,revoked_by=$4
@@ -1133,16 +1141,197 @@ RETURNING epoch,revision,updated_at,revoked_at,revoked_by`, client.ID, newEpoch(
 		return MCPClient{}, err
 	}
 	client.Status = MCPClientStatusRevoked
+	revokedIDs := []string{client.ID}
 	// Source revocation and every dependent workload epoch change commit together.
-	if _, err := tx.Exec(ctx, `UPDATE narthex_mcp_clients
+	rows, err := tx.Query(ctx, `UPDATE narthex_mcp_clients
 SET status='revoked',epoch=$2,revision=revision+1,updated_at=$3,revoked_at=$3,revoked_by=$4
-WHERE interactive_client_id=$1 AND status='active'`, client.ID, newEpoch(), now, revokedBy); err != nil {
+WHERE interactive_client_id=$1 AND status='active'
+RETURNING id`, client.ID, newEpoch(), now, revokedBy)
+	if err != nil {
+		return MCPClient{}, err
+	}
+	for rows.Next() {
+		var linkedID string
+		if err := rows.Scan(&linkedID); err != nil {
+			rows.Close()
+			return MCPClient{}, err
+		}
+		revokedIDs = append(revokedIDs, linkedID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return MCPClient{}, err
+	}
+	rows.Close()
+	grantRevoker := revokedBy
+	if grantRevoker == "" {
+		grantRevoker = "engine"
+	}
+	encryptedGrantRevoker, err := s.enc(grantRevoker)
+	if err != nil {
+		return MCPClient{}, fmt.Errorf("encrypt library memory grant revoker: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE narthex_library_memory_grants
+SET revoked_by=$2,revoked_at=$3
+WHERE revoked_at IS NULL
+  AND (
+    agent_surface_id = ANY($1)
+    OR memory_id IN (SELECT id FROM narthex_library_memories WHERE agent_surface_id = ANY($1))
+  )`, revokedIDs, encryptedGrantRevoker, now); err != nil {
+		return MCPClient{}, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE narthex_library_artifact_grants SET revoked_by=$2,revoked_at=$3 WHERE agent_surface_id = ANY($1) AND revoked_at IS NULL`, revokedIDs, encryptedGrantRevoker, now); err != nil {
+		return MCPClient{}, err
+	}
+	if err := s.revokeClientCollaborationsTx(ctx, tx, revokedIDs, grantRevoker, now); err != nil {
+		return MCPClient{}, err
+	}
+	// Remove workspace skill bindings for revoked clients (preserving the
+	// Engine-managed built-in guide binding) and bump each affected skill's
+	// binding generation under deterministic parent-row lock ordering.
+	skillRows, err := tx.Query(ctx, `
+SELECT DISTINCT skill_id
+FROM narthex_library_skill_bindings
+WHERE scope_kind=$1 AND scope_id = ANY($2) AND skill_id <> $3
+ORDER BY skill_id`, LibraryScopeAgentSurface, revokedIDs, usingSynaxisSkillID)
+	if err != nil {
+		return MCPClient{}, err
+	}
+	var affectedSkillIDs []string
+	for skillRows.Next() {
+		var skillID string
+		if err := skillRows.Scan(&skillID); err != nil {
+			skillRows.Close()
+			return MCPClient{}, err
+		}
+		affectedSkillIDs = append(affectedSkillIDs, skillID)
+	}
+	if err := skillRows.Err(); err != nil {
+		skillRows.Close()
+		return MCPClient{}, err
+	}
+	skillRows.Close()
+	if len(affectedSkillIDs) > 0 {
+		lockSkillRows, err := tx.Query(ctx, `SELECT id FROM narthex_library_skills WHERE id = ANY($1) ORDER BY id FOR UPDATE`, affectedSkillIDs)
+		if err != nil {
+			return MCPClient{}, err
+		}
+		for lockSkillRows.Next() {
+		}
+		if err := lockSkillRows.Err(); err != nil {
+			lockSkillRows.Close()
+			return MCPClient{}, err
+		}
+		lockSkillRows.Close()
+		if _, err := tx.Exec(ctx, `
+DELETE FROM narthex_library_skill_bindings
+WHERE scope_kind=$1 AND scope_id = ANY($2) AND skill_id <> $3`, LibraryScopeAgentSurface, revokedIDs, usingSynaxisSkillID); err != nil {
+			return MCPClient{}, err
+		}
+		for _, skillID := range affectedSkillIDs {
+			if _, err := s.bumpLibrarySkillBindingGenerationForUpdateTx(ctx, tx, skillID); err != nil {
+				return MCPClient{}, err
+			}
+		}
+	}
+	if _, err := tx.Exec(ctx, `
+UPDATE narthex_library_mcp_client_skill_authoring_leases
+SET revoked_at=$2,revoked_by=$3,updated_at=$2
+WHERE client_id = ANY($1) AND revoked_at IS NULL`, revokedIDs, now, encryptedGrantRevoker); err != nil {
+		return MCPClient{}, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM narthex_mcp_client_egress_policies WHERE client_id = ANY($1)`, revokedIDs); err != nil {
 		return MCPClient{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return MCPClient{}, err
 	}
 	return client, nil
+}
+
+func (s *PgStore) revokeClientCollaborationsTx(ctx context.Context, tx pgx.Tx, clientIDs []string, revoker string, now time.Time) error {
+	hashes := clientCollaborationPrincipalHashes(clientIDs)
+	if len(hashes) == 0 {
+		return nil
+	}
+	rows, err := tx.Query(ctx, `SELECT DISTINCT artifact_id FROM narthex_library_collaboration_principals WHERE principal_hash = ANY($1) ORDER BY artifact_id`, hashes)
+	if err != nil {
+		return err
+	}
+	var artifactIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		artifactIDs = append(artifactIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(artifactIDs) == 0 {
+		return nil
+	}
+	// Lock artifacts in canonical order before updating collaboration state so
+	// concurrent Collaborate transactions (which also lock the artifact row
+	// first) serialize cleanly.
+	lockRows, err := tx.Query(ctx, `SELECT id FROM narthex_library_artifacts WHERE id = ANY($1) ORDER BY id FOR UPDATE`, artifactIDs)
+	if err != nil {
+		return err
+	}
+	for lockRows.Next() {
+	}
+	if err := lockRows.Err(); err != nil {
+		lockRows.Close()
+		return err
+	}
+	lockRows.Close()
+
+	idSet := make(map[string]bool, len(clientIDs))
+	for _, id := range clientIDs {
+		if id != "" {
+			idSet[id] = true
+		}
+	}
+	for _, artifactID := range artifactIDs {
+		var sealed string
+		err := tx.QueryRow(ctx, `SELECT state FROM narthex_library_collaborations WHERE artifact_id=$1`, artifactID).Scan(&sealed)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		plain, err := s.dec(sealed)
+		if err != nil {
+			return err
+		}
+		var state libraryCollaborationState
+		if err := json.Unmarshal([]byte(plain), &state); err != nil {
+			return err
+		}
+		if !revokeClientCollaborationGrants(&state, idSet, revoker, now) {
+			continue
+		}
+		raw, err := json.Marshal(state)
+		if err != nil {
+			return err
+		}
+		reencoded, err := s.enc(string(raw))
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE narthex_library_collaborations SET state=$2 WHERE artifact_id=$1`, artifactID, reencoded); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM narthex_library_collaboration_principals WHERE principal_hash = ANY($1)`, hashes); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (s *PgStore) BindMCPClientProfile(ctx context.Context, precondition MCPClientPrecondition, binding MCPClientProfileBinding) (MCPClient, error) {

@@ -47,6 +47,22 @@ func (c *ConsoleAPI) handlePersonalWorkloadConnections(w http.ResponseWriter, r 
 		writeConnectionGrantError(w, ErrConnectionGrantInvalid)
 		return
 	}
+	for i := range in.ConnectionIDs {
+		id := strings.TrimSpace(in.ConnectionIDs[i])
+		if id == "" || len(id) > 200 || strings.ContainsAny(id, " \t\r\n/?#") {
+			writeConnectionGrantError(w, ErrConnectionGrantInvalid)
+			return
+		}
+		in.ConnectionIDs[i] = id
+	}
+	for i := range in.NamespaceIDs {
+		id := strings.TrimSpace(in.NamespaceIDs[i])
+		if id == "" || len(id) > 200 || strings.ContainsAny(id, " \t\r\n/?#") {
+			writeConnectionGrantError(w, ErrConnectionGrantInvalid)
+			return
+		}
+		in.NamespaceIDs[i] = id
+	}
 	allowed, err := store.SubjectAllowed(r.Context(), in.OwnerSubject)
 	if err != nil || !allowed {
 		w.WriteHeader(http.StatusForbidden)
@@ -81,7 +97,15 @@ func (c *ConsoleAPI) handlePersonalWorkloadConnections(w http.ResponseWriter, r 
 	sources := map[string]Account{}
 	for _, id := range selected {
 		a, found := c.store.Account(id)
-		if !found || !a.IsPersonal() || a.OwnerSubject != in.OwnerSubject || a.MemberCredentials {
+		if !found {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if accountDeliveredOnlyByExactGrant(a) {
+			writeApprovalNotSupportedForDelegated(w, r)
+			return
+		}
+		if !a.IsPersonal() || a.OwnerSubject != in.OwnerSubject || a.MemberCredentials {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -114,6 +138,7 @@ func (c *ConsoleAPI) handlePersonalWorkloadConnections(w http.ResponseWriter, r 
 		return
 	}
 	existing := map[string]bool{}
+	var toRevoke []ConnectionGrant
 	for _, g := range grants {
 		if !strings.HasPrefix(g.ID, "cgr_self_") || g.RecipientRef != client.Subject || g.OwnerSubject != in.OwnerSubject {
 			continue
@@ -127,25 +152,36 @@ func (c *ConsoleAPI) handlePersonalWorkloadConnections(w http.ResponseWriter, r 
 			continue
 		}
 		if g.RevokedAt == nil {
-			if _, err := store.RevokeConnectionGrant(r.Context(), g.ID, g.Revision); err != nil {
-				writeConnectionGrantError(w, err)
-				return
-			}
+			toRevoke = append(toRevoke, g)
 		}
 	}
-	for id, g := range wanted {
+	wantedIDs := make([]string, 0, len(wanted))
+	for id := range wanted {
+		wantedIDs = append(wantedIDs, id)
+	}
+	slices.Sort(wantedIDs)
+	createdGrants := make([]ConnectionGrant, 0, len(wantedIDs))
+	for _, id := range wantedIDs {
 		if existing[id] {
 			continue
 		}
-		a := sources[id]
-		if _, err := store.CreateConnectionGrant(r.Context(), g, accountPolicyPrecondition(a)); err != nil {
+		created, err := store.CreateConnectionGrant(r.Context(), wanted[id], accountPolicyPrecondition(sources[id]))
+		if err != nil {
+			for _, cg := range createdGrants {
+				_, _ = store.RevokeConnectionGrant(r.Context(), cg.ID, cg.Revision)
+			}
+			writeConnectionGrantError(w, err)
+			return
+		}
+		createdGrants = append(createdGrants, created)
+	}
+	for _, g := range toRevoke {
+		if _, err := store.RevokeConnectionGrant(r.Context(), g.ID, g.Revision); err != nil {
 			writeConnectionGrantError(w, err)
 			return
 		}
 	}
-	if c.gw != nil {
-		c.gw.RefreshMCPClients(r.Context())
-	}
+	c.refreshMCPClientProjection(r.Context())
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

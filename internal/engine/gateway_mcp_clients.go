@@ -117,7 +117,7 @@ func (g *Gateway) buildMCPClient(client MCPClient, accounts []Account) error {
 	if !ok {
 		endpoint = &connectorServer{kind: endpointKindClient}
 		m := newSynaxisMCPServer("narthex-client-"+client.Slug, mcpBootstrapSurfaceClient, features,
-			server.WithHooks(clientBootstrapHooks(endpoint)))
+			server.WithHooks(g.clientHooks(endpoint)))
 		// Only a workload client's transport lifts X-Synaxis-Caller-Grant;
 		// clientAccountHandler still drops it for any other caller.
 		handler := NewStreamableMCPHandler(m, "/mcp/clients/"+client.Slug)
@@ -136,8 +136,14 @@ func (g *Gateway) buildMCPClient(client MCPClient, accounts []Account) error {
 	endpoint.refreshedAt = time.Now()
 
 	var tools []cachedTool
+	missing := []Account{}
 	for _, account := range accounts {
 		direct := mcpClientDeliversAccount(client, account)
+		if client.Kind == MCPClientKindWorkload && g.projectedIncarnations[account.Name] != account.IncarnationID &&
+			!accountNeverAuthorized(account) && // nobody has had its tools yet
+			(direct || clientGrantedAccount(client, account, grants)) {
+			missing = append(missing, account)
+		}
 		for _, cached := range g.cached[account.Name] {
 			if cached.accountIncarnationID == "" || cached.accountIncarnationID != account.IncarnationID || cached.accountRevision != account.Revision || !equalAccountSnapshotURL(cached.accountURL, account.URL) {
 				continue
@@ -155,6 +161,13 @@ func (g *Gateway) buildMCPClient(client MCPClient, accounts []Account) error {
 				}
 			}
 			tool := cached
+			// A workload client's write tool parks for its owner's approval
+			// under its egress mark, or when the run says the agent has read
+			// Praxis. Inside the client/account guard, so the parked row names
+			// the agent. A granted tool is held in connectionGrantHandler.
+			if client.Kind == MCPClientKindWorkload && direct {
+				tool.handler = g.outsideWriteApprovalHandler(client.Slug, account, tool.sourceName, tool.tool, tool.handler)
+			}
 			// Recheck the durable client/account boundary immediately before an
 			// upstream call. A static MCPServer can briefly retain a prior tools
 			// list on another Engine replica, but it must never turn that stale
@@ -199,16 +212,29 @@ func (g *Gateway) buildMCPClient(client MCPClient, accounts []Account) error {
 			projected = append(projected, *tool)
 		}
 	}
+	endpoint.missing.Store(&missing)
 	endpoint.setTools(projected)
 	return nil
 }
 
-// clientBootstrapHooks writes a client endpoint's handshake instructions
+// clientHooks writes a client endpoint's handshake instructions
 // from its current Library facets (connectorServer.bootstrap), so a later
 // projection change reaches the next initialize or server/discover without
-// replacing the endpoint's MCPServer and its sessions.
-func clientBootstrapHooks(endpoint *connectorServer) *server.Hooks {
+// replacing the endpoint's MCPServer and its sessions. It also names, beside
+// the tools, the connections whose tools are missing from the list.
+func (g *Gateway) clientHooks(endpoint *connectorServer) *server.Hooks {
 	hooks := &server.Hooks{}
+	hooks.AddAfterListTools(func(_ context.Context, _ any, _ *mcp.ListToolsRequest, result *mcp.ListToolsResult) {
+		if missing := endpoint.missing.Load(); result != nil && missing != nil && len(*missing) > 0 {
+			if result.Meta == nil {
+				result.Meta = &mcp.Meta{}
+			}
+			if result.Meta.AdditionalFields == nil {
+				result.Meta.AdditionalFields = map[string]any{}
+			}
+			result.Meta.AdditionalFields[missingConnectionsMetaKey] = g.missingConnections(*missing)
+		}
+	})
 	hooks.AddAfterInitialize(func(_ context.Context, _ any, _ *mcp.InitializeRequest, result *mcp.InitializeResult) {
 		if features := endpoint.bootstrap.Load(); features != nil && result != nil {
 			result.Instructions = mcpBootstrapInstructions(mcpBootstrapSurfaceClient, *features)
@@ -451,6 +477,85 @@ func (g *Gateway) mcpClientProjectionMatches(client MCPClient) bool {
 	return matched
 }
 
+// InspectMCPConsent performs the read-only authorization and binding check
+// used by /authorize/inspect so Platform can render Engine-verified endpoint
+// metadata and offer "Replace sign-in" upfront without mutating any binding.
+func (g *Gateway) InspectMCPConsent(ctx context.Context, subject, role, oauthClientID, resource string) (oauthas.HostedConsentEndpointInfo, error) {
+	subject = strings.TrimSpace(subject)
+	role = strings.TrimSpace(role)
+	oauthClientID = strings.TrimSpace(oauthClientID)
+	if subject == "" || oauthClientID == "" {
+		return oauthas.HostedConsentEndpointInfo{}, errors.New("consent actor or OAuth client is missing")
+	}
+	slug, clientResource := mcpClientSlugFromResource(resource)
+	if !clientResource {
+		switch role {
+		case "owner", "admin":
+		default:
+			return oauthas.HostedConsentEndpointInfo{}, errors.New("only a workspace owner or admin may authorize shared MCP access")
+		}
+		if resource == "/mcp" {
+			return oauthas.HostedConsentEndpointInfo{
+				EndpointKind:  "root",
+				EndpointLabel: "Full workspace MCP",
+			}, nil
+		}
+		endpointSlug := strings.TrimPrefix(resource, "/mcp/")
+		if cs, ok := g.connectorStore(); ok {
+			if vc, found := cs.VirtualConnector(ctx, endpointSlug); found {
+				label := strings.TrimSpace(vc.Label)
+				if label == "" {
+					label = endpointSlug
+				}
+				return oauthas.HostedConsentEndpointInfo{
+					EndpointKind:  "connector",
+					EndpointLabel: label,
+				}, nil
+			}
+		}
+		if nsStore, ok := g.namespaceStore(); ok {
+			if ns, found := nsStore.Namespace(ctx, endpointSlug); found {
+				label := strings.TrimSpace(ns.Label)
+				if label == "" {
+					label = endpointSlug
+				}
+				return oauthas.HostedConsentEndpointInfo{
+					EndpointKind:  "bundle",
+					EndpointLabel: label,
+				}, nil
+			}
+		}
+		return oauthas.HostedConsentEndpointInfo{
+			EndpointKind:  "connector",
+			EndpointLabel: endpointSlug,
+		}, nil
+	}
+
+	store, ok := g.mcpClientStore()
+	if !ok {
+		return oauthas.HostedConsentEndpointInfo{}, errors.New("MCP client registry is unavailable")
+	}
+	client, found, err := lookupActiveMCPClient(ctx, store, slug)
+	if err != nil {
+		return oauthas.HostedConsentEndpointInfo{}, fmt.Errorf("%w: load MCP client: %w", oauthas.ErrAuthorizationStateUnavailable, err)
+	}
+	if !found {
+		return oauthas.HostedConsentEndpointInfo{}, errors.New("MCP client endpoint is unavailable")
+	}
+	actor := PlatformActor{UserID: subject, Role: role}
+	if !MCPClientAllowsActor(client, actor) {
+		return oauthas.HostedConsentEndpointInfo{}, errMCPClientConsentRefused
+	}
+	info := oauthas.HostedConsentEndpointInfo{
+		EndpointKind:  "client",
+		EndpointLabel: strings.TrimSpace(client.Name),
+	}
+	if client.OAuthClientID != "" && client.OAuthClientID != oauthClientID {
+		return info, fmt.Errorf("%w: %w", ErrMCPClientOAuthBinding, oauthas.ErrClientBoundToOtherApp)
+	}
+	return info, nil
+}
+
 // AuthorizeMCPConsent is the durable Engine-side half of a Platform consent.
 // Platform's query resource only chooses which member can open its UI; this
 // method sees the actual OAuth resource and signed role, so it is the final
@@ -545,9 +650,23 @@ func (g *Gateway) authorizeMCPConsent(ctx context.Context, subject, role, oauthC
 		if previous != "" && bound.OAuthClientID == oauthClientID {
 			log.Printf("engine: MCP client %q sign-in replaced by its member; the previous app's tokens are revoked", client.Slug)
 		}
+		replacedEpoch := replace && previous != "" && bound.OAuthClientID == oauthClientID && bound.Epoch != client.Epoch
 		client = bound
-	}
-	if err := g.RefreshMCPClients(ctx); err != nil {
+		if err := g.RefreshMCPClients(ctx); err != nil {
+			return err
+		}
+		if replacedEpoch {
+			cleanupCtx, cancel := approvalWriteContext(ctx)
+			cleanupCtx = withPlatformActor(cleanupCtx, actor)
+			if _, err := g.CancelEndpointApprovals(cleanupCtx, client.Slug, "platform:"+actor.UserID, "MCP client sign-in was replaced"); err != nil {
+				log.Printf("engine: cancel pending approvals after sign-in replacement for %q: %v", client.Slug, err)
+			}
+			if err := g.revokeClientAllowances(cleanupCtx, client.Slug, client.Epoch); err != nil {
+				log.Printf("engine: revoke standing allowances after sign-in replacement for %q: %v", client.Slug, err)
+			}
+			cancel()
+		}
+	} else if err := g.RefreshMCPClients(ctx); err != nil {
 		return err
 	}
 	if epoch, live := g.MCPClientEpoch(client.Slug); !live || epoch != client.Epoch {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -500,7 +501,7 @@ LEFT JOIN LATERAL (
     ORDER BY version_number DESC
     LIMIT 1
 ) latest ON TRUE
-WHERE ($1::timestamptz IS NULL OR s.updated_at < $1 OR (s.updated_at = $1 AND s.id < $2))
+WHERE NOT s.private AND ($1::timestamptz IS NULL OR s.updated_at < $1 OR (s.updated_at = $1 AND s.id < $2))
 ORDER BY s.updated_at DESC,s.id DESC
 LIMIT $3`, afterTimestamp, cursor.ID, limit+1)
 	if err != nil {
@@ -746,14 +747,23 @@ func (s *PgStore) LibrarySkillVersion(ctx context.Context, skillID, id string) (
 }
 
 func (s *PgStore) CreateLibrarySkillVersion(ctx context.Context, version LibrarySkillVersion) (LibrarySkillVersion, error) {
-	return s.createLibrarySkillVersion(ctx, version, nil)
+	return s.createLibrarySkillVersionCAS(ctx, version, nil, "")
 }
 
-func (s *PgStore) createLibrarySkillVersion(ctx context.Context, version LibrarySkillVersion, bundle *LibrarySkillBundle, guard ...LibraryMemberSkillRequest) (LibrarySkillVersion, error) {
+func (s *PgStore) createLibrarySkillVersionCAS(ctx context.Context, version LibrarySkillVersion, bundle *LibrarySkillBundle, expectedLatestVersionID string) (LibrarySkillVersion, error) {
+	return s.createLibrarySkillVersion(ctx, version, bundle, expectedLatestVersionID)
+}
+
+func (s *PgStore) createLibrarySkillVersion(ctx context.Context, version LibrarySkillVersion, bundle *LibrarySkillBundle, expectedLatestVersionID string, guard ...LibraryMemberSkillRequest) (LibrarySkillVersion, error) {
 	if isBuiltInLibrarySkillID(version.SkillID) || isReservedBuiltInLibraryVersionID(version.ID) {
 		return LibrarySkillVersion{}, ErrLibraryBuiltInManaged
 	}
 	if bundle != nil {
+		if bundle.SkillName != nil {
+			if err := validateLibrarySkillNameUpdate(*bundle.SkillName); err != nil {
+				return LibrarySkillVersion{}, err
+			}
+		}
 		if bundle.SkillDescription != nil {
 			if err := validateLibrarySkillDescriptionUpdate(*bundle.SkillDescription); err != nil {
 				return LibrarySkillVersion{}, err
@@ -795,11 +805,15 @@ func (s *PgStore) createLibrarySkillVersion(ctx context.Context, version Library
 	}
 	defer tx.Rollback(ctx)
 	var skillID string
-	if err := tx.QueryRow(ctx, `SELECT id FROM narthex_library_skills WHERE id=$1 FOR UPDATE`, normalized.SkillID).Scan(&skillID); err != nil {
+	var private bool
+	if err := tx.QueryRow(ctx, `SELECT id,private FROM narthex_library_skills WHERE id=$1 FOR UPDATE`, normalized.SkillID).Scan(&skillID, &private); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return LibrarySkillVersion{}, ErrLibrarySkillNotFound
 		}
 		return LibrarySkillVersion{}, err
+	}
+	if len(guard) == 0 && private {
+		return LibrarySkillVersion{}, ErrLibraryMemberSkillAccess
 	}
 	if len(guard) > 0 {
 		if err := s.guardMemberSkillTx(ctx, tx, guard[0], ""); err != nil {
@@ -811,6 +825,9 @@ func (s *PgStore) createLibrarySkillVersion(ctx context.Context, version Library
 	head, err := s.scanLibrarySkillVersion(tx.QueryRow(ctx, `SELECT `+librarySkillVersionColumns+` FROM narthex_library_skill_versions WHERE skill_id=$1 ORDER BY version_number DESC,id DESC LIMIT 1`, normalized.SkillID))
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return LibrarySkillVersion{}, err
+	}
+	if expected := strings.TrimSpace(expectedLatestVersionID); expected != "" && (err != nil || head.ID != expected) {
+		return LibrarySkillVersion{}, ErrLibrarySkillVersionConflict
 	}
 	if len(guard) > 0 && (err != nil || head.ID != guard[0].BaseVersionID) {
 		return LibrarySkillVersion{}, ErrLibraryMemberSkillConflict
@@ -839,13 +856,36 @@ func (s *PgStore) createLibrarySkillVersion(ctx context.Context, version Library
 		provenance.changelog, provenance.origin, provenance.generator, provenance.model, provenance.promptDigest, provenance.draftID, manifest, normalized.ManifestDigest); err != nil {
 		return LibrarySkillVersion{}, err
 	}
-	if bundle != nil && bundle.SkillDescription != nil {
-		description, err := s.enc(*bundle.SkillDescription)
-		if err != nil {
-			return LibrarySkillVersion{}, fmt.Errorf("encrypt library skill description: %w", err)
-		}
-		if _, err := tx.Exec(ctx, `UPDATE narthex_library_skills SET description=$2,updated_at=$3 WHERE id=$1`, normalized.SkillID, description, normalized.CreatedAt); err != nil {
-			return LibrarySkillVersion{}, err
+	if bundle != nil && (bundle.SkillName != nil || bundle.SkillDescription != nil) {
+		switch {
+		case bundle.SkillName != nil && bundle.SkillDescription != nil:
+			name, err := s.enc(strings.TrimSpace(*bundle.SkillName))
+			if err != nil {
+				return LibrarySkillVersion{}, fmt.Errorf("encrypt library skill name: %w", err)
+			}
+			description, err := s.enc(*bundle.SkillDescription)
+			if err != nil {
+				return LibrarySkillVersion{}, fmt.Errorf("encrypt library skill description: %w", err)
+			}
+			if _, err := tx.Exec(ctx, `UPDATE narthex_library_skills SET name=$2,description=$3,updated_at=$4 WHERE id=$1`, normalized.SkillID, name, description, normalized.CreatedAt); err != nil {
+				return LibrarySkillVersion{}, err
+			}
+		case bundle.SkillName != nil:
+			name, err := s.enc(strings.TrimSpace(*bundle.SkillName))
+			if err != nil {
+				return LibrarySkillVersion{}, fmt.Errorf("encrypt library skill name: %w", err)
+			}
+			if _, err := tx.Exec(ctx, `UPDATE narthex_library_skills SET name=$2,updated_at=$3 WHERE id=$1`, normalized.SkillID, name, normalized.CreatedAt); err != nil {
+				return LibrarySkillVersion{}, err
+			}
+		default:
+			description, err := s.enc(*bundle.SkillDescription)
+			if err != nil {
+				return LibrarySkillVersion{}, fmt.Errorf("encrypt library skill description: %w", err)
+			}
+			if _, err := tx.Exec(ctx, `UPDATE narthex_library_skills SET description=$2,updated_at=$3 WHERE id=$1`, normalized.SkillID, description, normalized.CreatedAt); err != nil {
+				return LibrarySkillVersion{}, err
+			}
 		}
 	} else if _, err := tx.Exec(ctx, `UPDATE narthex_library_skills SET updated_at=$2 WHERE id=$1`, normalized.SkillID, normalized.CreatedAt); err != nil {
 		return LibrarySkillVersion{}, err
@@ -1100,14 +1140,22 @@ func (s *PgStore) CreateLibraryArtifactDraft(ctx context.Context, draft LibraryA
 	if err != nil {
 		return LibraryArtifactDraft{}, err
 	}
-	if err := s.validateLibraryArtifactSource(ctx, normalized.SourceArtifactID, normalized.SourceArtifactVersionID, normalized.SourceArtifactDigest); err != nil {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return LibraryArtifactDraft{}, err
+	}
+	defer tx.Rollback(ctx)
+	if err := s.validateLibraryArtifactSourceTx(ctx, tx, normalized.SourceArtifactID, normalized.SourceArtifactVersionID, normalized.SourceArtifactDigest); err != nil {
 		return LibraryArtifactDraft{}, err
 	}
 	values, err := s.encryptLibraryArtifactDraft(normalized)
 	if err != nil {
 		return LibraryArtifactDraft{}, err
 	}
-	if _, err := s.pool.Exec(ctx, libraryArtifactDraftInsert, values...); err != nil {
+	if _, err := tx.Exec(ctx, libraryArtifactDraftInsert, values...); err != nil {
+		return LibraryArtifactDraft{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return LibraryArtifactDraft{}, err
 	}
 	return normalized, nil
@@ -1123,12 +1171,12 @@ func (s *PgStore) LibraryArtifactDraft(ctx context.Context, id string) (LibraryA
 
 // ImportPlatformLibraryArtifactDraft mirrors the skill import's retry loop:
 // a concurrent duplicate rolls back its draft and re-reads the winner.
+// Idempotency lookup runs before source validation inside the transaction so
+// an already-imported draft still replays after its cited source is deleted,
+// matching FileStore.
 func (s *PgStore) ImportPlatformLibraryArtifactDraft(ctx context.Context, request LibraryPlatformArtifactDraftImport, createdBy string) (LibraryArtifactDraft, bool, error) {
 	normalized, err := normalizeLibraryPlatformArtifactDraftImport(request, createdBy)
 	if err != nil {
-		return LibraryArtifactDraft{}, false, err
-	}
-	if err := s.validateLibraryArtifactSource(ctx, normalized.draft.SourceArtifactID, normalized.draft.SourceArtifactVersionID, normalized.draft.SourceArtifactDigest); err != nil {
 		return LibraryArtifactDraft{}, false, err
 	}
 	for attempt := 0; attempt < 3; attempt++ {
@@ -1167,6 +1215,10 @@ func (s *PgStore) importPlatformLibraryArtifactDraft(ctx context.Context, normal
 		}
 		return draft, true, false, nil
 	case !errors.Is(err, pgx.ErrNoRows):
+		return LibraryArtifactDraft{}, false, false, err
+	}
+
+	if err := s.validateLibraryArtifactSourceTx(ctx, tx, normalized.draft.SourceArtifactID, normalized.draft.SourceArtifactVersionID, normalized.draft.SourceArtifactDigest); err != nil {
 		return LibraryArtifactDraft{}, false, false, err
 	}
 
@@ -1627,6 +1679,15 @@ func (s *PgStore) upsertLibrarySkillBinding(ctx context.Context, binding Library
 		if err := s.guardMemberSkillClientTx(ctx, tx, *guard); err != nil {
 			return LibrarySkillBinding{}, err
 		}
+	} else if normalized.ScopeKind == LibraryScopeAgentSurface {
+		var status string
+		err := tx.QueryRow(ctx, `SELECT status FROM narthex_mcp_clients WHERE id=$1 FOR SHARE`, normalized.ScopeID).Scan(&status)
+		if err == nil && MCPClientStatus(status) == MCPClientStatusRevoked {
+			return LibrarySkillBinding{}, ErrMCPClientRevoked
+		}
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return LibrarySkillBinding{}, err
+		}
 	}
 	var skillID string
 	if err := tx.QueryRow(ctx, `SELECT id FROM narthex_library_skills WHERE id=$1 FOR UPDATE`, normalized.SkillID).Scan(&skillID); err != nil {
@@ -1658,15 +1719,12 @@ func (s *PgStore) upsertLibrarySkillBinding(ctx context.Context, binding Library
 			return LibrarySkillBinding{}, err
 		}
 		if !memberOwnsSkill(skill, guard.Subject) {
-			grant := memberSkillGrant(grants, *guard)
-			if grant == nil {
-				return LibrarySkillBinding{}, ErrLibraryMemberSkillAccess
-			}
 			client, err := loadMCPClientForUpdate(ctx, tx, normalized.ScopeID)
 			if err != nil {
 				return LibrarySkillBinding{}, err
 			}
-			if !skillGrantAllows(*grant, normalized.SkillID, normalized.PinnedVersionID, client.Subject, time.Now().UTC()) {
+			grant := memberSkillGrantForBind(grants, normalized.SkillID, normalized.PinnedVersionID, guard.Subject, client.Subject, time.Now().UTC())
+			if grant == nil {
 				return LibrarySkillBinding{}, ErrLibraryMemberSkillAccess
 			}
 			normalized.SharedGrantID = grant.ID
@@ -1725,16 +1783,28 @@ func (s *PgStore) deleteLibrarySkillBinding(ctx context.Context, skillID, bindin
 	}
 	defer tx.Rollback(ctx)
 	if guard != nil {
+		// A skill the member cannot see is missing, whatever the agent: the same answer as FileStore.
+		// This read takes no lock; the full check runs again below, once the skill is locked.
+		if err := s.guardMemberSkillTx(ctx, tx, *guard, ""); err != nil {
+			return err
+		}
 		if err := s.guardMemberSkillClientTx(ctx, tx, *guard); err != nil {
 			return err
 		}
 	}
 	var lockedSkillID string
-	if err := tx.QueryRow(ctx, `SELECT id FROM narthex_library_skills WHERE id=$1 FOR UPDATE`, skillID).Scan(&lockedSkillID); err != nil {
+	var private bool
+	if err := tx.QueryRow(ctx, `SELECT id,private FROM narthex_library_skills WHERE id=$1 FOR UPDATE`, skillID).Scan(&lockedSkillID, &private); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
+			if guard != nil {
+				return ErrLibrarySkillNotFound
+			}
 			return ErrLibraryBindingNotFound
 		}
 		return err
+	}
+	if guard == nil && private {
+		return ErrLibraryMemberSkillAccess
 	}
 	if guard != nil {
 		if err := s.guardMemberSkillTx(ctx, tx, *guard, guard.AgentSurfaceID); err != nil {
@@ -1781,12 +1851,25 @@ func (s *PgStore) CreateLibrarySkillEvaluation(ctx context.Context, evaluation L
 	if evaluation.CreatedAt.IsZero() {
 		evaluation.CreatedAt = time.Now().UTC()
 	}
-	var versionID string
-	err := s.pool.QueryRow(ctx, `SELECT id FROM narthex_library_skill_versions WHERE id=$1 AND skill_id=$2`, evaluation.SkillVersionID, evaluation.SkillID).Scan(&versionID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		if _, found := s.LibrarySkill(ctx, evaluation.SkillID); !found {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return LibrarySkillEvaluation{}, err
+	}
+	defer tx.Rollback(ctx)
+	var skillID string
+	var private bool
+	if err := tx.QueryRow(ctx, `SELECT id,private FROM narthex_library_skills WHERE id=$1 FOR SHARE`, evaluation.SkillID).Scan(&skillID, &private); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
 			return LibrarySkillEvaluation{}, ErrLibrarySkillNotFound
 		}
+		return LibrarySkillEvaluation{}, err
+	}
+	if private {
+		return LibrarySkillEvaluation{}, ErrLibraryMemberSkillAccess
+	}
+	var versionID string
+	err = tx.QueryRow(ctx, `SELECT id FROM narthex_library_skill_versions WHERE id=$1 AND skill_id=$2`, evaluation.SkillVersionID, evaluation.SkillID).Scan(&versionID)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return LibrarySkillEvaluation{}, ErrLibrarySkillVersionNotFound
 	}
 	if err != nil {
@@ -1804,7 +1887,10 @@ func (s *PgStore) CreateLibrarySkillEvaluation(ctx context.Context, evaluation L
 	if err != nil {
 		return LibrarySkillEvaluation{}, fmt.Errorf("encrypt library skill evaluation created by: %w", err)
 	}
-	if _, err := s.pool.Exec(ctx, `INSERT INTO narthex_library_skill_evaluations (id,skill_id,skill_version_id,evaluator,score,passed,summary,evidence_digest,created_by,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, evaluation.ID, evaluation.SkillID, evaluation.SkillVersionID, evaluator, evaluation.Score, evaluation.Passed, summary, evaluation.EvidenceDigest, createdBy, evaluation.CreatedAt); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO narthex_library_skill_evaluations (id,skill_id,skill_version_id,evaluator,score,passed,summary,evidence_digest,created_by,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, evaluation.ID, evaluation.SkillID, evaluation.SkillVersionID, evaluator, evaluation.Score, evaluation.Passed, summary, evaluation.EvidenceDigest, createdBy, evaluation.CreatedAt); err != nil {
+		return LibrarySkillEvaluation{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return LibrarySkillEvaluation{}, err
 	}
 	return evaluation, nil
@@ -2827,6 +2913,10 @@ func (s *PgStore) LibraryArtifactVersion(ctx context.Context, artifactID, id str
 }
 
 func (s *PgStore) CreateLibraryArtifactVersion(ctx context.Context, version LibraryArtifactVersion) (LibraryArtifactVersion, error) {
+	return s.createLibraryArtifactVersionCAS(ctx, version, "")
+}
+
+func (s *PgStore) createLibraryArtifactVersionCAS(ctx context.Context, version LibraryArtifactVersion, expectedLatestVersionID string) (LibraryArtifactVersion, error) {
 	normalized, err := normalizedLibraryArtifactVersion(version)
 	if err != nil {
 		return LibraryArtifactVersion{}, err
@@ -2864,10 +2954,13 @@ func (s *PgStore) CreateLibraryArtifactVersion(ctx context.Context, version Libr
 	}
 	// The artifact row lock above serializes head reads; a text revision
 	// never follows an image head.
-	var latestFormat string
-	err = tx.QueryRow(ctx, `SELECT format FROM narthex_library_artifact_versions WHERE artifact_id=$1 ORDER BY version_number DESC LIMIT 1`, normalized.ArtifactID).Scan(&latestFormat)
+	var latestID, latestFormat string
+	err = tx.QueryRow(ctx, `SELECT id, format FROM narthex_library_artifact_versions WHERE artifact_id=$1 ORDER BY version_number DESC LIMIT 1`, normalized.ArtifactID).Scan(&latestID, &latestFormat)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return LibraryArtifactVersion{}, err
+	}
+	if expectedLatestVersionID != "" && (latestID == "" || latestID != expectedLatestVersionID) {
+		return LibraryArtifactVersion{}, ErrLibraryArtifactVersionConflict
 	}
 	if latestFormat == LibraryArtifactFormatImage {
 		return LibraryArtifactVersion{}, ErrLibraryArtifactFormatMismatch
@@ -2928,6 +3021,7 @@ func (s *PgStore) ActiveLibraryArtifactGrant(ctx context.Context, artifactID, ag
 }
 
 func (s *PgStore) CreateLibraryArtifactGrant(ctx context.Context, grant LibraryArtifactGrant) (LibraryArtifactGrant, error) {
+	requireHead := grant.RequireHead
 	if grant.ID == "" {
 		grant.ID = newLibraryArtifactGrantID()
 	}
@@ -2951,23 +3045,44 @@ func (s *PgStore) CreateLibraryArtifactGrant(ctx context.Context, grant LibraryA
 		return LibraryArtifactGrant{}, err
 	}
 	defer tx.Rollback(ctx)
-	var versionDigest string
-	err = tx.QueryRow(ctx, `SELECT digest FROM narthex_library_artifact_versions WHERE artifact_id=$1 AND id=$2 FOR KEY SHARE`, normalized.ArtifactID, normalized.ArtifactVersionID).Scan(&versionDigest)
-	if errors.Is(err, pgx.ErrNoRows) {
-		var artifactExists bool
-		if lookupErr := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM narthex_library_artifacts WHERE id=$1)`, normalized.ArtifactID).Scan(&artifactExists); lookupErr != nil {
-			return LibraryArtifactGrant{}, lookupErr
-		}
-		if !artifactExists {
-			return LibraryArtifactGrant{}, ErrLibraryArtifactNotFound
-		}
-		return LibraryArtifactGrant{}, ErrLibraryArtifactVersionNotFound
+	artifactLockQuery := `SELECT content_kind FROM narthex_library_artifacts WHERE id=$1 FOR KEY SHARE`
+	if requireHead {
+		// Serialize against concurrent createLibraryArtifactVersionCAS calls so
+		// head-pinned grants cannot race past a newly appended version.
+		artifactLockQuery = `SELECT content_kind FROM narthex_library_artifacts WHERE id=$1 FOR UPDATE`
+	}
+	var contentKind string
+	err = tx.QueryRow(ctx, artifactLockQuery, normalized.ArtifactID).Scan(&contentKind)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && contentKind == LibraryContentChatReply) {
+		return LibraryArtifactGrant{}, ErrLibraryArtifactNotFound
 	}
 	if err != nil {
 		return LibraryArtifactGrant{}, err
 	}
-	if versionDigest != normalized.ArtifactVersionDigest {
-		return LibraryArtifactGrant{}, ErrLibraryArtifactVersionNotFound
+	if requireHead {
+		var latestID, latestDigest string
+		err = tx.QueryRow(ctx, `SELECT id, digest FROM narthex_library_artifact_versions WHERE artifact_id=$1 ORDER BY version_number DESC LIMIT 1`, normalized.ArtifactID).Scan(&latestID, &latestDigest)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return LibraryArtifactGrant{}, ErrLibraryArtifactVersionNotFound
+		}
+		if err != nil {
+			return LibraryArtifactGrant{}, err
+		}
+		if latestID != normalized.ArtifactVersionID || latestDigest != normalized.ArtifactVersionDigest {
+			return LibraryArtifactGrant{}, ErrLibraryArtifactVersionNotFound
+		}
+	} else {
+		var versionDigest string
+		err = tx.QueryRow(ctx, `SELECT digest FROM narthex_library_artifact_versions WHERE artifact_id=$1 AND id=$2 FOR KEY SHARE`, normalized.ArtifactID, normalized.ArtifactVersionID).Scan(&versionDigest)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return LibraryArtifactGrant{}, ErrLibraryArtifactVersionNotFound
+		}
+		if err != nil {
+			return LibraryArtifactGrant{}, err
+		}
+		if versionDigest != normalized.ArtifactVersionDigest {
+			return LibraryArtifactGrant{}, ErrLibraryArtifactVersionNotFound
+		}
 	}
 	var status MCPClientStatus
 	// Take the same parent-row lock used by RevokeMCPClient. A weaker key-share
@@ -3048,6 +3163,10 @@ func (s *PgStore) ReviewLibraryArtifactVersion(ctx context.Context, artifactID, 
 }
 
 func (s *PgStore) ReviewLibraryArtifactVersionWithComment(ctx context.Context, artifactID, versionID, status, reviewedBy, comment string, reviewedAt time.Time) (LibraryArtifactVersion, error) {
+	return s.reviewLibraryArtifactVersionCAS(ctx, artifactID, versionID, status, reviewedBy, comment, reviewedAt, "", "")
+}
+
+func (s *PgStore) reviewLibraryArtifactVersionCAS(ctx context.Context, artifactID, versionID, status, reviewedBy, comment string, reviewedAt time.Time, expectedLatestVersionID, expectedRedactionStatus string) (LibraryArtifactVersion, error) {
 	if status != LibraryRedactionApproved && status != LibraryRedactionRejected {
 		return LibraryArtifactVersion{}, errors.New("redaction review status must be approved or rejected")
 	}
@@ -3073,8 +3192,31 @@ func (s *PgStore) ReviewLibraryArtifactVersionWithComment(ctx context.Context, a
 		return LibraryArtifactVersion{}, err
 	}
 	defer tx.Rollback(ctx)
+	var contentKind string
+	if expectedLatestVersionID != "" {
+		err = tx.QueryRow(ctx, `SELECT content_kind FROM narthex_library_artifacts WHERE id=$1 FOR UPDATE`, artifactID).Scan(&contentKind)
+	} else {
+		err = tx.QueryRow(ctx, `SELECT content_kind FROM narthex_library_artifacts WHERE id=$1 FOR SHARE`, artifactID).Scan(&contentKind)
+	}
+	if errors.Is(err, pgx.ErrNoRows) || contentKind == LibraryContentChatReply {
+		return LibraryArtifactVersion{}, ErrLibraryArtifactNotFound
+	}
+	if err != nil {
+		return LibraryArtifactVersion{}, err
+	}
+	if expectedLatestVersionID != "" {
+		var latestID string
+		err := tx.QueryRow(ctx, `SELECT id FROM narthex_library_artifact_versions WHERE artifact_id=$1 ORDER BY version_number DESC LIMIT 1`, artifactID).Scan(&latestID)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return LibraryArtifactVersion{}, err
+		}
+		if latestID == "" || latestID != expectedLatestVersionID {
+			return LibraryArtifactVersion{}, ErrLibraryArtifactVersionConflict
+		}
+	}
 	var publicationClaimedAt *time.Time
-	err = tx.QueryRow(ctx, `SELECT publication_claimed_at FROM narthex_library_artifact_versions WHERE artifact_id=$1 AND id=$2 FOR UPDATE`, artifactID, versionID).Scan(&publicationClaimedAt)
+	var currentStatus string
+	err = tx.QueryRow(ctx, `SELECT publication_claimed_at, redaction_status FROM narthex_library_artifact_versions WHERE artifact_id=$1 AND id=$2 FOR UPDATE`, artifactID, versionID).Scan(&publicationClaimedAt, &currentStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
 		var exists bool
 		if lookupErr := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM narthex_library_artifacts WHERE id=$1)`, artifactID).Scan(&exists); lookupErr != nil {
@@ -3090,6 +3232,14 @@ func (s *PgStore) ReviewLibraryArtifactVersionWithComment(ctx context.Context, a
 	}
 	if publicationClaimedAt != nil {
 		return LibraryArtifactVersion{}, ErrLibraryArtifactPublicationClaimed
+	}
+	if expectedRedactionStatus != "" {
+		if currentStatus == "" {
+			currentStatus = LibraryRedactionPending
+		}
+		if currentStatus != expectedRedactionStatus {
+			return LibraryArtifactVersion{}, ErrLibraryArtifactVersionConflict
+		}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE narthex_library_artifact_versions SET redaction_status=$3, reviewed_by=$4, reviewed_at=$5, review_comment=$6 WHERE artifact_id=$1 AND id=$2`, artifactID, versionID, status, encryptedReviewedBy, reviewedAt, encryptedComment); err != nil {
 		return LibraryArtifactVersion{}, err
@@ -3111,7 +3261,7 @@ func (s *PgStore) ReviewLibraryArtifactVersionWithComment(ctx context.Context, a
 // single consistent reviewed-latest observation.
 func (s *PgStore) libraryPublicationCandidateTx(ctx context.Context, tx pgx.Tx, artifactID string) (LibraryPublicationCandidate, error) {
 	artifact, err := s.scanLibraryArtifact(tx.QueryRow(ctx, `SELECT `+libraryArtifactColumns+` FROM narthex_library_artifacts WHERE id=$1 FOR UPDATE`, artifactID))
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, pgx.ErrNoRows) || artifact.ContentKind == LibraryContentChatReply {
 		return LibraryPublicationCandidate{}, ErrLibraryArtifactNotFound
 	}
 	if err != nil {
@@ -3133,6 +3283,9 @@ func (s *PgStore) libraryPublicationCandidateTx(ctx context.Context, tx pgx.Tx, 
 	if version.RedactionStatus != LibraryRedactionApproved || version.ReviewedAt.IsZero() {
 		return LibraryPublicationCandidate{}, ErrLibraryPublicationNotReady
 	}
+	if strings.TrimSpace(version.Body) == "" {
+		return LibraryPublicationCandidate{}, ErrLibraryPublicationNotReady
+	}
 	candidate := LibraryPublicationCandidate{
 		ArtifactID: artifact.ID, ArtifactVersionID: version.ID, Digest: version.Digest,
 		Title: artifact.Title, Summary: artifact.Summary, Format: version.Format, Body: version.Body,
@@ -3149,6 +3302,8 @@ func (s *PgStore) libraryPublicationCandidateTx(ctx context.Context, tx pgx.Tx, 
 		var skillVersion int
 		if err := tx.QueryRow(ctx, `SELECT version_number FROM narthex_library_skill_versions WHERE id=$1 AND skill_id=$2`, artifact.SkillVersionID, artifact.SkillID).Scan(&skillVersion); err == nil {
 			candidate.Provenance.SkillVersion = skillVersion
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return LibraryPublicationCandidate{}, err
 		}
 	}
 	return candidate, nil

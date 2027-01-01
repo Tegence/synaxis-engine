@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -19,11 +21,13 @@ const (
 	// A bundle create carries every file inline (base64 grows bytes by a
 	// third) plus SKILL.md and metadata. The cap tracks the Engine bundle
 	// limit rather than the single-document limit.
-	libraryConsoleBundleBodyLimit      = libraryMaxSkillBundleBytes*4/3 + libraryMaxContentBytes + 64<<10
-	libraryConsolePageCursorHeader     = "X-Synaxis-Library-Cursor"
-	libraryConsolePageLimitHeader      = "X-Synaxis-Library-Limit"
-	libraryConsolePageNextCursorHeader = "X-Synaxis-Library-Next-Cursor"
-	libraryConsolePageCursorMaxBytes   = 1024
+	libraryConsoleBundleBodyLimit       = libraryMaxSkillBundleBytes*4/3 + libraryMaxContentBytes + 64<<10
+	libraryConsolePageCursorHeader      = "X-Synaxis-Library-Cursor"
+	libraryConsolePageLimitHeader       = "X-Synaxis-Library-Limit"
+	libraryConsolePageFilterHeader      = "X-Synaxis-Library-Filter"
+	libraryConsolePageNextCursorHeader  = "X-Synaxis-Library-Next-Cursor"
+	libraryConsolePageReviewCountHeader = "X-Synaxis-Library-Review-Count"
+	libraryConsolePageCursorMaxBytes    = 1024
 
 	libraryConsolePageKindSkills    = "skills"
 	libraryConsolePageKindArtifacts = "artifacts"
@@ -90,6 +94,14 @@ func decodeLibraryBodyWithLimit(w http.ResponseWriter, r *http.Request, destinat
 	return true
 }
 
+func (c *ConsoleAPI) workspaceLibrarySkill(ctx context.Context, id string) (LibrarySkill, bool) {
+	skill, found := c.libraryStore.LibrarySkill(ctx, id)
+	if !found || skill.Private {
+		return LibrarySkill{}, false
+	}
+	return skill, true
+}
+
 func writeLibraryError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrLibrarySkillNotFound),
@@ -116,14 +128,22 @@ func writeLibraryError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 	case errors.Is(err, ErrLibrarySkillExists):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "a skill with that slug already exists"})
+	case errors.Is(err, ErrLibraryMemberSkillAccess):
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": ErrLibraryMemberSkillAccess.Error()})
 	case errors.Is(err, ErrLibraryBuiltInManaged):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "this skill is managed by Synaxis Engine"})
 	case errors.Is(err, ErrLibraryBuiltInConflict):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "the built-in Library manifest conflicts with persisted state"})
 	case errors.Is(err, ErrLibraryArtifactGrantExists):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "this artifact already has a live grant for that MCP client"})
+	case errors.Is(err, ErrLibraryArtifactVersionConflict):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "the artifact changed before the update could be saved"})
+	case errors.Is(err, ErrLibrarySkillVersionConflict):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "the skill changed before the update could be saved"})
 	case errors.Is(err, ErrLibraryMemoryVersionConflict):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "the memory changed before it could be reviewed"})
+	case errors.Is(err, ErrLibraryMemoryReplacedChanged):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "a memory you chose to replace changed; nothing was approved"})
 	case errors.Is(err, ErrLibraryMemoryGrantExists):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "this memory already has a live grant for that MCP client"})
 	case errors.Is(err, ErrLibraryMemoryGrantOwner):
@@ -576,11 +596,16 @@ func (c *ConsoleAPI) handleLibrarySkillByID(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if r.Method == http.MethodPatch {
+		if _, found := c.workspaceLibrarySkill(r.Context(), r.PathValue("id")); !found {
+			writeLibraryError(w, ErrLibrarySkillNotFound)
+			return
+		}
 		// The only editable skill metadata is the description. It is the
 		// display-safe "when to use" text that SKILL.md front matter must agree
 		// with; name, slug, versions, bindings, and authority are not touched.
 		var request struct {
-			Description *string `json:"description"`
+			Description       *string `json:"description"`
+			ExpectedUpdatedAt string  `json:"expectedUpdatedAt"`
 		}
 		if !decodeLibraryBody(w, r, &request) {
 			return
@@ -589,12 +614,32 @@ func (c *ConsoleAPI) handleLibrarySkillByID(w http.ResponseWriter, r *http.Reque
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "description is required"})
 			return
 		}
+		var expectedUpdatedAt *time.Time
+		if raw := strings.TrimSpace(request.ExpectedUpdatedAt); raw != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, raw)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expectedUpdatedAt must be a valid RFC3339 timestamp"})
+				return
+			}
+			utc := parsed.UTC()
+			expectedUpdatedAt = &utc
+		}
 		bundleStore, supported := c.libraryStore.(LibrarySkillBundleStore)
 		if !supported {
 			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "skill metadata edits are not supported by this store"})
 			return
 		}
-		skill, err := bundleStore.UpdateLibrarySkillDescription(r.Context(), r.PathValue("id"), strings.TrimSpace(*request.Description))
+		var skill LibrarySkill
+		var err error
+		description := strings.TrimSpace(*request.Description)
+		switch s := c.libraryStore.(type) {
+		case *FileStore:
+			skill, err = s.updateLibrarySkillDescriptionCAS(r.Context(), r.PathValue("id"), description, expectedUpdatedAt)
+		case *PgStore:
+			skill, err = s.updateLibrarySkillDescriptionCAS(r.Context(), r.PathValue("id"), description, expectedUpdatedAt)
+		default:
+			skill, err = bundleStore.UpdateLibrarySkillDescription(r.Context(), r.PathValue("id"), description)
+		}
 		if err != nil {
 			writeLibraryError(w, err)
 			return
@@ -606,7 +651,8 @@ func (c *ConsoleAPI) handleLibrarySkillByID(w http.ResponseWriter, r *http.Reque
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	skill, found := c.libraryStore.LibrarySkill(r.Context(), r.PathValue("id"))
+	w.Header().Set("Cache-Control", "no-store")
+	skill, found := c.workspaceLibrarySkill(r.Context(), r.PathValue("id"))
 	if !found {
 		writeLibraryError(w, ErrLibrarySkillNotFound)
 		return
@@ -650,7 +696,8 @@ func (c *ConsoleAPI) handleLibrarySkillVersions(w http.ResponseWriter, r *http.R
 		return
 	}
 	skillID := r.PathValue("id")
-	if _, found := c.libraryStore.LibrarySkill(r.Context(), skillID); !found {
+	skill, found := c.workspaceLibrarySkill(r.Context(), skillID)
+	if !found {
 		writeLibraryError(w, ErrLibrarySkillNotFound)
 		return
 	}
@@ -674,11 +721,13 @@ func (c *ConsoleAPI) handleLibrarySkillVersions(w http.ResponseWriter, r *http.R
 			// Description, when present and different, updates the skill record
 			// in the same write as the version so SKILL.md front matter and the
 			// record can be revised together.
-			Description *string `json:"description"`
+			Description             *string `json:"description"`
+			ExpectedLatestVersionID string  `json:"expectedLatestVersionId"`
 		}
 		if !decodeLibraryBodyWithLimit(w, r, &request, libraryConsoleBundleBodyLimit) {
 			return
 		}
+		expectedLatestVersionID := strings.TrimSpace(request.ExpectedLatestVersionID)
 		draft, provenance, err := c.librarySkillVersionProvenanceForRequest(r.Context(), request.DraftID, request.Origin)
 		if err != nil {
 			writeLibraryError(w, err)
@@ -692,7 +741,6 @@ func (c *ConsoleAPI) handleLibrarySkillVersions(w http.ResponseWriter, r *http.R
 				request.RequestedCapabilities = draft.RequestedCapabilities
 			}
 		}
-		skill, _ := c.libraryStore.LibrarySkill(r.Context(), skillID)
 		files, bundleAuthored, err := libraryConsoleSkillFiles(request.Files, request.BundleBase64)
 		if err != nil {
 			writeLibraryError(w, err)
@@ -730,19 +778,35 @@ func (c *ConsoleAPI) handleLibrarySkillVersions(w http.ResponseWriter, r *http.R
 			}
 			bundle.SkillDescription = descriptionUpdate
 			bundle.FilesDeclared = filesDeclared
-			version, err = bundleStore.CreateLibrarySkillBundleVersion(r.Context(), LibrarySkillVersion{
+			versionInput := LibrarySkillVersion{
 				SkillID: skillID, Content: content, RequestedCapabilities: request.RequestedCapabilities,
 				Changelog: request.Changelog, Provenance: provenance, CreatedBy: libraryActorRef(actor),
-			}, bundle)
+			}
+			switch s := c.libraryStore.(type) {
+			case *FileStore:
+				version, err = s.createLibrarySkillVersionCAS(r.Context(), versionInput, &bundle, expectedLatestVersionID)
+			case *PgStore:
+				version, err = s.createLibrarySkillVersionCAS(r.Context(), versionInput, &bundle, expectedLatestVersionID)
+			default:
+				version, err = bundleStore.CreateLibrarySkillBundleVersion(r.Context(), versionInput, bundle)
+			}
 		} else {
 			if err := validateLibrarySkillFrontMatter(skill, request.Content, false); err != nil {
 				writeLibraryError(w, err)
 				return
 			}
-			version, err = c.libraryStore.CreateLibrarySkillVersion(r.Context(), LibrarySkillVersion{
+			versionInput := LibrarySkillVersion{
 				SkillID: skillID, Content: request.Content, RequestedCapabilities: request.RequestedCapabilities,
 				Changelog: request.Changelog, Provenance: provenance, CreatedBy: libraryActorRef(actor),
-			})
+			}
+			switch s := c.libraryStore.(type) {
+			case *FileStore:
+				version, err = s.createLibrarySkillVersionCAS(r.Context(), versionInput, nil, expectedLatestVersionID)
+			case *PgStore:
+				version, err = s.createLibrarySkillVersionCAS(r.Context(), versionInput, nil, expectedLatestVersionID)
+			default:
+				version, err = c.libraryStore.CreateLibrarySkillVersion(r.Context(), versionInput)
+			}
 		}
 		if err != nil {
 			writeLibraryError(w, err)
@@ -775,8 +839,9 @@ func (c *ConsoleAPI) handleLibrarySkillEvidence(w http.ResponseWriter, r *http.R
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	skillID := r.PathValue("id")
-	if _, found := c.libraryStore.LibrarySkill(r.Context(), skillID); !found {
+	if _, found := c.workspaceLibrarySkill(r.Context(), skillID); !found {
 		writeLibraryError(w, ErrLibrarySkillNotFound)
 		return
 	}
@@ -819,7 +884,7 @@ func (c *ConsoleAPI) handleLibrarySkillBindings(w http.ResponseWriter, r *http.R
 		return
 	}
 	skillID := r.PathValue("id")
-	if _, found := c.libraryStore.LibrarySkill(r.Context(), skillID); !found {
+	if _, found := c.workspaceLibrarySkill(r.Context(), skillID); !found {
 		writeLibraryError(w, ErrLibrarySkillNotFound)
 		return
 	}
@@ -865,6 +930,10 @@ func (c *ConsoleAPI) handleLibrarySkillBindingByID(w http.ResponseWriter, r *htt
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	if _, found := c.workspaceLibrarySkill(r.Context(), r.PathValue("id")); !found {
+		writeLibraryError(w, ErrLibrarySkillNotFound)
+		return
+	}
 	if err := c.libraryStore.DeleteLibrarySkillBinding(r.Context(), r.PathValue("id"), r.PathValue("binding")); err != nil {
 		writeLibraryError(w, err)
 		return
@@ -878,7 +947,7 @@ func (c *ConsoleAPI) handleLibrarySkillEvaluations(w http.ResponseWriter, r *htt
 		return
 	}
 	skillID := r.PathValue("id")
-	if _, found := c.libraryStore.LibrarySkill(r.Context(), skillID); !found {
+	if _, found := c.workspaceLibrarySkill(r.Context(), skillID); !found {
 		writeLibraryError(w, ErrLibrarySkillNotFound)
 		return
 	}
@@ -916,6 +985,22 @@ func (c *ConsoleAPI) handleLibrarySkillEvaluations(w http.ResponseWriter, r *htt
 	}
 }
 
+func validDraftRequestSingleLineText(value string, maxBytes int) bool {
+	if len(value) > maxBytes || !utf8.ValidString(value) {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			return false
+		}
+	}
+	return true
+}
+
+func validDraftRequestMultilineText(value string, maxBytes int) bool {
+	return len(value) <= maxBytes && utf8.ValidString(value) && !strings.ContainsRune(value, 0)
+}
+
 func (c *ConsoleAPI) handleLibrarySkillDrafts(w http.ResponseWriter, r *http.Request) {
 	actor, ok := c.requireLibraryAdministrator(w, r)
 	if !ok || !c.librarySupported(w) {
@@ -946,12 +1031,25 @@ func (c *ConsoleAPI) handleLibrarySkillDrafts(w http.ResponseWriter, r *http.Req
 	if !decodeLibraryBody(w, r, &request) {
 		return
 	}
-	if len(strings.TrimSpace(request.Prompt)) == 0 || len(request.Prompt) > libraryMaxContentBytes {
+	if !validDraftRequestSingleLineText(request.Name, libraryMaxNameBytes) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "draft name is invalid"})
+		return
+	}
+	if !validDraftRequestMultilineText(request.Description, libraryMaxDescriptionBytes) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "draft description is invalid"})
+		return
+	}
+	if len(strings.TrimSpace(request.Prompt)) == 0 || !validDraftRequestMultilineText(request.Prompt, libraryMaxContentBytes) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "a bounded draft prompt is required"})
 		return
 	}
+	capabilities, err := normalizeLibraryCapabilities(request.RequestedCapabilities)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "requested capabilities are invalid"})
+		return
+	}
 	generation, err := c.draftGenerator.GenerateSkillDraft(r.Context(), SkillDraftGenerationRequest{
-		Name: request.Name, Description: request.Description, Prompt: request.Prompt, RequestedCapabilities: request.RequestedCapabilities,
+		Name: request.Name, Description: request.Description, Prompt: request.Prompt, RequestedCapabilities: capabilities,
 	})
 	if err != nil {
 		if errors.Is(err, ErrLibraryDraftGeneratorUnavailable) {
@@ -1026,7 +1124,15 @@ func (c *ConsoleAPI) handleLibraryArtifactDrafts(w http.ResponseWriter, r *http.
 	if !decodeLibraryBody(w, r, &request) {
 		return
 	}
-	if len(strings.TrimSpace(request.Prompt)) == 0 || len(request.Prompt) > libraryMaxContentBytes {
+	if !validDraftRequestSingleLineText(request.Title, libraryMaxNameBytes) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "draft title is invalid"})
+		return
+	}
+	if !validDraftRequestMultilineText(request.Summary, libraryMaxDescriptionBytes) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "draft summary is invalid"})
+		return
+	}
+	if len(strings.TrimSpace(request.Prompt)) == 0 || !validDraftRequestMultilineText(request.Prompt, libraryMaxContentBytes) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "a bounded draft prompt is required"})
 		return
 	}
@@ -1071,9 +1177,10 @@ func (c *ConsoleAPI) handleLibraryArtifactDrafts(w http.ResponseWriter, r *http.
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "artifact draft generation failed"})
 		return
 	}
-	format := result.Format
-	if format == "" {
-		format = request.Format
+	format := request.Format
+	if result.Format != "" && result.Format != request.Format {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "artifact draft generator returned an unexpected format"})
+		return
 	}
 	draft, err := c.libraryStore.CreateLibraryArtifactDraft(r.Context(), LibraryArtifactDraft{
 		Title: result.Title, Summary: result.Summary, Content: result.Content, Format: format,
@@ -1310,6 +1417,7 @@ func (c *ConsoleAPI) handleLibraryArtifactByID(w http.ResponseWriter, r *http.Re
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	artifact, found := c.libraryStore.LibraryArtifact(r.Context(), r.PathValue("id"))
 	if !found {
 		writeLibraryError(w, ErrLibraryArtifactNotFound)
@@ -1359,18 +1467,20 @@ func (c *ConsoleAPI) handleLibraryArtifactVersions(w http.ResponseWriter, r *htt
 		writeJSON(w, http.StatusOK, versions)
 	case http.MethodPost:
 		var request struct {
-			Format     string `json:"format"`
-			Body       string `json:"body"`
-			DraftID    string `json:"draftId"`
-			Changelog  string `json:"changelog"`
-			Origin     string `json:"origin"`
-			MIMEType   string `json:"mimeType"`
-			DataBase64 string `json:"dataBase64"`
-			AltText    string `json:"altText"`
+			Format                  string `json:"format"`
+			Body                    string `json:"body"`
+			DraftID                 string `json:"draftId"`
+			Changelog               string `json:"changelog"`
+			Origin                  string `json:"origin"`
+			MIMEType                string `json:"mimeType"`
+			DataBase64              string `json:"dataBase64"`
+			AltText                 string `json:"altText"`
+			ExpectedLatestVersionID string `json:"expectedLatestVersionId"`
 		}
 		if !decodeLibraryBody(w, r, &request) {
 			return
 		}
+		expectedLatestVersionID := strings.TrimSpace(request.ExpectedLatestVersionID)
 		draft, provenance, err := c.libraryArtifactVersionProvenanceForRequest(r.Context(), request.DraftID, request.Origin)
 		if err != nil {
 			writeLibraryError(w, err)
@@ -1394,6 +1504,7 @@ func (c *ConsoleAPI) handleLibraryArtifactVersions(w http.ResponseWriter, r *htt
 			version, err := mediaStore.CreateLibraryHumanImageArtifactVersion(r.Context(), LibraryHumanImageArtifactVersionCreateRequest{
 				ArtifactID: artifactID, Image: image, AltText: request.AltText, CreatedBy: libraryActorRef(actor),
 				Changelog: request.Changelog, Provenance: provenance,
+				ExpectedLatestVersionID: expectedLatestVersionID,
 			})
 			if err != nil {
 				writeLibraryError(w, err)
@@ -1410,10 +1521,19 @@ func (c *ConsoleAPI) handleLibraryArtifactVersions(w http.ResponseWriter, r *htt
 				request.Format = draft.Format
 			}
 		}
-		version, err := c.libraryStore.CreateLibraryArtifactVersion(r.Context(), LibraryArtifactVersion{
+		versionInput := LibraryArtifactVersion{
 			ArtifactID: artifactID, Format: request.Format, Body: request.Body,
 			Changelog: request.Changelog, Provenance: provenance, CreatedBy: libraryActorRef(actor),
-		})
+		}
+		var version LibraryArtifactVersion
+		switch s := c.libraryStore.(type) {
+		case *FileStore:
+			version, err = s.createLibraryArtifactVersionCAS(r.Context(), versionInput, expectedLatestVersionID)
+		case *PgStore:
+			version, err = s.createLibraryArtifactVersionCAS(r.Context(), versionInput, expectedLatestVersionID)
+		default:
+			version, err = c.libraryStore.CreateLibraryArtifactVersion(r.Context(), versionInput)
+		}
 		if err != nil {
 			writeLibraryError(w, err)
 			return
@@ -1436,6 +1556,7 @@ func (c *ConsoleAPI) handleLibraryArtifactMedia(w http.ResponseWriter, r *http.R
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	mediaStore, supported := c.libraryStore.(LibraryArtifactMediaStore)
 	if !supported {
 		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "artifact media is not supported by this store"})
@@ -1498,7 +1619,8 @@ func (c *ConsoleAPI) handleLibraryArtifactGrants(w http.ResponseWriter, r *http.
 		return
 	}
 	artifactID := r.PathValue("id")
-	if _, found := c.libraryStore.LibraryArtifact(r.Context(), artifactID); !found {
+	artifact, found := c.libraryStore.LibraryArtifact(r.Context(), artifactID)
+	if !found || artifact.ContentKind == LibraryContentChatReply {
 		writeLibraryError(w, ErrLibraryArtifactNotFound)
 		return
 	}
@@ -1577,14 +1699,36 @@ func (c *ConsoleAPI) handleLibraryArtifactReview(w http.ResponseWriter, r *http.
 		return
 	}
 	var request struct {
-		ArtifactVersionID string `json:"artifactVersionId"`
-		Status            string `json:"status"`
-		Comment           string `json:"comment"`
+		ArtifactVersionID       string `json:"artifactVersionId"`
+		Status                  string `json:"status"`
+		Comment                 string `json:"comment"`
+		ExpectedLatestVersionID string `json:"expectedLatestVersionId"`
+		ExpectedRedactionStatus string `json:"expectedRedactionStatus"`
 	}
 	if !decodeLibraryBody(w, r, &request) {
 		return
 	}
-	version, err := c.libraryStore.ReviewLibraryArtifactVersionWithComment(r.Context(), r.PathValue("id"), request.ArtifactVersionID, request.Status, libraryActorRef(actor), request.Comment, time.Now().UTC())
+	expectedLatestVersionID := strings.TrimSpace(request.ExpectedLatestVersionID)
+	expectedRedactionStatus := strings.TrimSpace(request.ExpectedRedactionStatus)
+	switch expectedRedactionStatus {
+	case "", LibraryRedactionPending, LibraryRedactionApproved, LibraryRedactionRejected:
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expectedRedactionStatus must be pending, approved, or rejected"})
+		return
+	}
+	var (
+		version LibraryArtifactVersion
+		err     error
+	)
+	now := time.Now().UTC()
+	switch s := c.libraryStore.(type) {
+	case *FileStore:
+		version, err = s.reviewLibraryArtifactVersionCAS(r.Context(), r.PathValue("id"), request.ArtifactVersionID, request.Status, libraryActorRef(actor), request.Comment, now, expectedLatestVersionID, expectedRedactionStatus)
+	case *PgStore:
+		version, err = s.reviewLibraryArtifactVersionCAS(r.Context(), r.PathValue("id"), request.ArtifactVersionID, request.Status, libraryActorRef(actor), request.Comment, now, expectedLatestVersionID, expectedRedactionStatus)
+	default:
+		version, err = c.libraryStore.ReviewLibraryArtifactVersionWithComment(r.Context(), r.PathValue("id"), request.ArtifactVersionID, request.Status, libraryActorRef(actor), request.Comment, now)
+	}
 	if err != nil {
 		writeLibraryError(w, err)
 		return
@@ -1601,6 +1745,7 @@ func (c *ConsoleAPI) handleLibraryPublicationCandidate(w http.ResponseWriter, r 
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	// A hosted candidate contains the artifact body after it has passed the
 	// Engine review gate. It is an Engine-to-Platform handoff, never a browser
 	// management read: Platform alone decides whether to mint or revoke a
@@ -1626,6 +1771,7 @@ func (c *ConsoleAPI) handleLibraryPublicationClaim(w http.ResponseWriter, r *htt
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	// This is deliberately narrower than a general Platform Library write.
 	// The service may only compare-and-claim the version/digest it just read
 	// through the candidate route, then receive the safe snapshot to persist.
@@ -1638,6 +1784,12 @@ func (c *ConsoleAPI) handleLibraryPublicationClaim(w http.ResponseWriter, r *htt
 		Digest            string `json:"digest"`
 	}
 	if !decodeLibraryBody(w, r, &request) {
+		return
+	}
+	request.ArtifactVersionID = strings.TrimSpace(request.ArtifactVersionID)
+	request.Digest = strings.TrimSpace(request.Digest)
+	if request.ArtifactVersionID == "" || request.Digest == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "artifactVersionId and digest are required"})
 		return
 	}
 	candidate, err := c.libraryStore.ClaimLibraryPublicationCandidate(
@@ -1740,6 +1892,7 @@ func (c *ConsoleAPI) handleLibraryRunByID(w http.ResponseWriter, r *http.Request
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	run, found := c.libraryStore.LibraryRun(r.Context(), r.PathValue("id"))
 	if !found {
 		writeLibraryError(w, ErrLibraryRunNotFound)
@@ -1795,12 +1948,17 @@ func (c *ConsoleAPI) handleLibrarySkillVersionFile(w http.ResponseWriter, r *htt
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	bundleStore, supported := c.libraryStore.(LibrarySkillBundleStore)
 	if !supported {
 		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "skill bundles are not supported by this store"})
 		return
 	}
 	skillID, versionID := r.PathValue("id"), r.PathValue("versionId")
+	if _, found := c.workspaceLibrarySkill(r.Context(), skillID); !found {
+		writeLibraryError(w, ErrLibrarySkillNotFound)
+		return
+	}
 	filePath, err := normalizeLibrarySkillPath(r.PathValue("path"))
 	if err != nil {
 		writeLibraryError(w, ErrLibrarySkillFileNotFound)
@@ -1823,8 +1981,8 @@ func (c *ConsoleAPI) handleLibrarySkillVersionFile(w http.ResponseWriter, r *htt
 	if LibrarySkillFileIsText(contentType) {
 		contentType += "; charset=utf-8"
 	}
-	writeLibraryAttachment(w, contentType, path.Base(file.Path), data)
 	w.Header().Set("X-Synaxis-File-Digest", file.Digest)
+	writeLibraryAttachment(w, contentType, path.Base(file.Path), data)
 }
 
 // handleLibrarySkillVersionBundle returns a deterministic .skill zip of one
@@ -1838,13 +1996,14 @@ func (c *ConsoleAPI) handleLibrarySkillVersionBundle(w http.ResponseWriter, r *h
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	bundleStore, supported := c.libraryStore.(LibrarySkillBundleStore)
 	if !supported {
 		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "skill bundles are not supported by this store"})
 		return
 	}
 	skillID, versionID := r.PathValue("id"), r.PathValue("versionId")
-	skill, found := c.libraryStore.LibrarySkill(r.Context(), skillID)
+	skill, found := c.workspaceLibrarySkill(r.Context(), skillID)
 	if !found {
 		writeLibraryError(w, ErrLibrarySkillNotFound)
 		return
@@ -1868,8 +2027,8 @@ func (c *ConsoleAPI) handleLibrarySkillVersionBundle(w http.ResponseWriter, r *h
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "skill bundle is unavailable"})
 		return
 	}
-	writeLibraryAttachment(w, "application/zip", skill.Slug+".skill", archive)
 	w.Header().Set("X-Synaxis-Manifest-Digest", version.ManifestDigest)
+	writeLibraryAttachment(w, "application/zip", skill.Slug+".skill", archive)
 }
 
 func writeLibraryAttachment(w http.ResponseWriter, contentType, filename string, data []byte) {

@@ -166,6 +166,66 @@ func TestValidateStaticCredsForUpstreamRejectsSlackClientWithoutSecret(t *testin
 	}
 }
 
+func TestGoogleWorkspaceMCPURLRecognitionOfflineExtrasAndReuse(t *testing.T) {
+	validURLs := []string{
+		"https://gmailmcp.googleapis.com/mcp/v1",
+		"https://drivemcp.googleapis.com/mcp/v1",
+		"https://sheetsmcp.googleapis.com/mcp/v1",
+		"https://docsmcp.googleapis.com/mcp/v1",
+		"https://calendarmcp.googleapis.com/mcp/v1",
+		"https://slidesmcp.googleapis.com/mcp/v1",
+		"https://chatmcp.googleapis.com/mcp/v1",
+		"https://tasksmcp.googleapis.com/mcp/v1",
+		"https://drivemcp.googleapis.com/mcp/v1self/",
+	}
+	for _, rawURL := range validURLs {
+		if !isGoogleWorkspaceMCPURL(rawURL) {
+			t.Errorf("isGoogleWorkspaceMCPURL(%q) = false, want true", rawURL)
+		}
+		persisted := Account{
+			URL:          rawURL,
+			ClientID:     "google-client-id",
+			ClientSecret: "google-client-secret",
+			Scope:        "https://www.googleapis.com/auth/drive.readonly",
+		}
+		got := effectiveStaticCreds(nil, persisted, true, rawURL)
+		if got == nil || got.AuthorizationExtras["access_type"] != "offline" || got.AuthorizationExtras["prompt"] != "consent" || got.AuthorizationExtras["include_granted_scopes"] != "true" {
+			t.Errorf("effectiveStaticCreds(%q) missing offline extras: %+v", rawURL, got)
+		}
+		noSecret := &StaticCreds{ClientID: "google-client-id", Scope: persisted.Scope}
+		if err := validateStaticCredsForUpstream(noSecret, rawURL); err == nil {
+			t.Errorf("validateStaticCredsForUpstream(%q) without secret = nil, want error", rawURL)
+		}
+	}
+
+	invalidURLs := []string{
+		"http://drivemcp.googleapis.com/mcp/v1",
+		"https://drivemcp.googleapis.com:8443/mcp/v1",
+		"https://drivemcp.googleapis.com/mcp/v2",
+		"https://drivemcp.googleapis.com/mcp/v1?foo=bar",
+		"https://user@drivemcp.googleapis.com/mcp/v1",
+		"https://evil.example/mcp/v1",
+	}
+	for _, rawURL := range invalidURLs {
+		if isGoogleWorkspaceMCPURL(rawURL) {
+			t.Errorf("isGoogleWorkspaceMCPURL(%q) = true, want false", rawURL)
+		}
+	}
+
+	if !canReuseStaticOAuthClient("https://gmailmcp.googleapis.com/mcp/v1", "https://drivemcp.googleapis.com/mcp/v1") {
+		t.Error("expected Gmail static OAuth client to be reusable for Google Drive")
+	}
+	if !canReuseStaticOAuthClient("https://mcp.example.com/team-a", "https://mcp.example.com/team-b") {
+		t.Error("expected same-host HTTPS connections to allow OAuth client reuse")
+	}
+	if canReuseStaticOAuthClient("https://gmailmcp.googleapis.com/mcp/v1", slackMCPURL) {
+		t.Error("expected Gmail static OAuth client not to be reusable for Slack")
+	}
+	if canReuseStaticOAuthClient("https://gmailmcp.googleapis.com/mcp/v1", "https://evil.example/mcp") {
+		t.Error("expected Gmail static OAuth client not to be reusable for third-party hosts")
+	}
+}
+
 func TestFinishConnectMergesOAuthIntoCurrentAccountAfterMetadataAndPolicyEdits(t *testing.T) {
 	ctx := context.Background()
 	g := newConnectorTestGateway(t, map[string][]string{

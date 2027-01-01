@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -25,6 +26,7 @@ import (
 const (
 	hostedConsentTTL            = 5 * time.Minute
 	hostedAssertionType         = "synaxis-engine-consent+jwt"
+	hostedInspectAssertionType  = "synaxis-engine-consent-inspect+jwt"
 	hostedRequestPlaintextLimit = 4 << 10
 	hostedRequestTokenLimit     = 6 << 10
 	hostedAssertionLimit        = 8 << 10
@@ -176,7 +178,7 @@ func (s *Server) authorizedResource(raw string) (string, bool) {
 	return path, true
 }
 
-func (s *Server) beginHostedConsent(w http.ResponseWriter, r *http.Request, request authorizationRequest) {
+func (s *Server) beginHostedConsent(w http.ResponseWriter, r *http.Request, request authorizationRequest, client *cimdClient) {
 	now := s.now()
 	expires := now.Add(hostedConsentTTL)
 
@@ -219,11 +221,55 @@ func (s *Server) beginHostedConsent(w http.ResponseWriter, r *http.Request, requ
 	// encrypted request as authority and verifies the signed role against this
 	// exact resource before it creates a code.
 	q.Set("resource_path", request.resourcePath)
+	// Which app asks. Also only hints: Platform signs what it showed, and the
+	// Engine refuses an approval of a page that showed another app.
+	shown := consentAppOf(request)
+	q.Set("app_returns_to", shown.ReturnsTo)
+	if shown.Host != "" {
+		q.Set("app_host", shown.Host)
+	}
+	if client != nil && client.name != "" {
+		q.Set("app_name", client.name)
+	}
 	consentURL.RawQuery = q.Encode()
 
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	http.Redirect(w, r, consentURL.String(), http.StatusFound)
+}
+
+// consentApp is the app a consent page names, by what it cannot fake: where the
+// authorization code goes, and the host of a published client_id. The name an
+// app gives itself is not part of it.
+type consentApp struct {
+	ReturnsTo string `json:"returns_to"`
+	Host      string `json:"host"`
+}
+
+func consentAppOf(request authorizationRequest) consentApp {
+	app := consentApp{ReturnsTo: displayHost(request.redirectURI)}
+	if IsClientIDMetadataDocumentURL(request.clientID) {
+		app.Host = displayHost(request.clientID)
+	}
+	return app
+}
+
+// displayHost is a URL's lowercased host, with a port only when it is not the
+// scheme's own. For an app's own scheme it is the scheme ("cursor:"): that, and
+// not the host behind it, decides which app opens.
+func displayHost(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	if scheme := strings.ToLower(u.Scheme); isAppScheme(scheme) {
+		return scheme + ":"
+	}
+	host := strings.ToLower(u.Host)
+	if u.Scheme == "https" {
+		host = strings.TrimSuffix(host, ":443")
+	}
+	return host
 }
 
 func (s *Server) hostedRequestToken(request authorizationRequest, expires time.Time) (string, error) {
@@ -348,6 +394,9 @@ type hostedApprovalClaims struct {
 	// move a subject-bound endpoint's binding to this OAuth client (see
 	// SetHostedConsentReplacer). It means nothing for shared resources.
 	Replace bool `json:"replace,omitempty"`
+	// App is what the consent page showed. A Platform from before it was shown
+	// leaves it out; any other must have shown the app that really asks.
+	App *consentApp `json:"app,omitempty"`
 }
 
 func (s *Server) verifyHostedApproval(assertion, requestToken string) (hostedApprovalClaims, error) {
@@ -439,6 +488,195 @@ func validOpaqueID(id string) bool {
 	return true
 }
 
+type hostedInspectClaims struct {
+	Audience      string `json:"aud"`
+	EngineIssuer  string `json:"engine_issuer"`
+	Subject       string `json:"sub"`
+	Role          string `json:"role"`
+	RequestSHA256 string `json:"request_sha256"`
+	ExpiresAt     int64  `json:"exp"`
+}
+
+type hostedConsentInspectResponse struct {
+	ResourcePath  string `json:"resource_path"`
+	EndpointKind  string `json:"endpoint_kind,omitempty"`
+	EndpointLabel string `json:"endpoint_label,omitempty"`
+	ClientKind    string `json:"client_kind"`
+	ClientHost    string `json:"client_host,omitempty"`
+	ClientName    string `json:"client_name,omitempty"`
+	RedirectHost  string `json:"redirect_host,omitempty"`
+	Loopback      bool   `json:"loopback,omitempty"`
+	Scope         string `json:"scope,omitempty"`
+	ExpiresAt     int64  `json:"expires_at"`
+	BindingState  string `json:"binding_state"`
+}
+
+func (s *Server) verifyHostedInspectAssertion(assertion, requestToken string) (hostedInspectClaims, error) {
+	var claims hostedInspectClaims
+	if len(assertion) == 0 || len(assertion) > hostedAssertionLimit {
+		return claims, errors.New("invalid hosted consent inspection assertion")
+	}
+	parts := strings.Split(assertion, ".")
+	if len(parts) != 3 {
+		return claims, errors.New("invalid hosted consent inspection assertion")
+	}
+	headerJSON, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return claims, errors.New("invalid hosted consent inspection assertion")
+	}
+	var header hostedAssertionHeader
+	if err := json.Unmarshal(headerJSON, &header); err != nil ||
+		header.Algorithm != "EdDSA" || header.Type != hostedInspectAssertionType {
+		return claims, errors.New("invalid hosted consent inspection assertion")
+	}
+	claimsJSON, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil || json.Unmarshal(claimsJSON, &claims) != nil {
+		return claims, errors.New("invalid hosted consent inspection assertion")
+	}
+	signature, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil || len(signature) != ed25519.SignatureSize ||
+		!ed25519.Verify(s.hosted.publicKey, []byte(parts[0]+"."+parts[1]), signature) {
+		return claims, errors.New("invalid hosted consent inspection assertion")
+	}
+	now := s.now()
+	requestHash := sha256.Sum256([]byte(requestToken))
+	expectedHash := base64.RawURLEncoding.EncodeToString(requestHash[:])
+	if claims.Audience != s.issuer ||
+		claims.EngineIssuer != s.issuer ||
+		!validHostedSubject(claims.Subject) ||
+		!validHostedRole(claims.Role) ||
+		subtle.ConstantTimeCompare([]byte(claims.RequestSHA256), []byte(expectedHash)) != 1 ||
+		claims.ExpiresAt <= now.Unix() ||
+		claims.ExpiresAt > now.Add(hostedConsentTTL).Unix() {
+		return hostedInspectClaims{}, errors.New("invalid hosted consent inspection assertion")
+	}
+	return claims, nil
+}
+
+func (s *Server) handleHostedConsentInspect(w http.ResponseWriter, r *http.Request) {
+	if s.hosted == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	r.Body = http.MaxBytesReader(w, r.Body, hostedAssertionLimit+hostedRequestTokenLimit+1024)
+	if err := r.ParseForm(); err != nil {
+		oauthErr(w, http.StatusBadRequest, "invalid_request", "invalid form")
+		return
+	}
+	requestToken := r.PostForm.Get("request")
+	assertion := r.PostForm.Get("assertion")
+
+	request, requestExpires, err := s.verifyHostedRequestToken(requestToken)
+	if err != nil {
+		oauthErr(w, http.StatusBadRequest, "invalid_request", "invalid or expired consent request")
+		return
+	}
+	claims, err := s.verifyHostedInspectAssertion(assertion, requestToken)
+	if err != nil {
+		oauthErr(w, http.StatusUnauthorized, "invalid_approval", "inspection assertion rejected")
+		return
+	}
+	if err := s.syncTokenGeneration(r.Context()); err != nil {
+		oauthErr(w, http.StatusServiceUnavailable, "temporarily_unavailable", "authorization state unavailable")
+		return
+	}
+	cimdApp, err := s.revalidateHostedRequestWithClient(r.Context(), request)
+	if err != nil {
+		if isCIMDTransient(err) {
+			unavailable(w)
+			return
+		}
+		oauthErr(w, http.StatusBadRequest, "invalid_request", "authorization request is no longer valid")
+		return
+	}
+
+	now := s.now()
+	requestHash := sha256.Sum256([]byte(requestToken))
+	requestReplayKey := base64.RawURLEncoding.EncodeToString(requestHash[:])
+	requestReplayStorageKey := "request:" + requestReplayKey
+
+	s.mu.RLock()
+	if request.generation == "" || request.generation != s.tokenGeneration || !now.Before(requestExpires) {
+		s.mu.RUnlock()
+		oauthErr(w, http.StatusBadRequest, "invalid_request", "invalid or expired consent request")
+		return
+	}
+	if expires, replayed := s.usedConsentRequests[requestReplayKey]; replayed && now.Before(expires) {
+		s.mu.RUnlock()
+		oauthErr(w, http.StatusConflict, "approval_replayed", "consent request has already been decided")
+		return
+	}
+	if _, inFlight := s.hostedInFlightRequests[requestReplayKey]; inFlight {
+		s.mu.RUnlock()
+		oauthErr(w, http.StatusConflict, "approval_replayed", "consent request is already being decided")
+		return
+	}
+	s.mu.RUnlock()
+
+	if inspectStore, ok := s.grantStoreForRequest().(OAuthGrantReplayInspectStore); ok {
+		grantCtx, cancel := grantStoreContext(r.Context())
+		used, err := inspectStore.IsHostedConsentReplayUsed(grantCtx, requestReplayStorageKey, now)
+		cancel()
+		if err != nil {
+			oauthErr(w, http.StatusServiceUnavailable, "temporarily_unavailable", "authorization state unavailable")
+			return
+		}
+		if used {
+			oauthErr(w, http.StatusConflict, "approval_replayed", "consent request has already been decided")
+			return
+		}
+	}
+
+	bindingState := "ready"
+	var endpointInfo HostedConsentEndpointInfo
+	if s.hostedConsentInspector != nil {
+		info, err := s.hostedConsentInspector(r.Context(), claims.Subject, claims.Role, request.clientID, request.resourcePath)
+		switch {
+		case err == nil:
+			endpointInfo = info
+		case errors.Is(err, ErrAuthorizationStateUnavailable):
+			unavailable(w)
+			return
+		case errors.Is(err, ErrClientBoundToOtherApp):
+			bindingState = "bound_other_app"
+			endpointInfo = info
+		default:
+			oauthErr(w, http.StatusForbidden, "access_denied", "the resource owner is not permitted to authorize this client")
+			return
+		}
+	} else if clientBoundResource(request.resourcePath) {
+		oauthErr(w, http.StatusForbidden, "access_denied", "the resource owner is not permitted to authorize this client")
+		return
+	}
+
+	response := hostedConsentInspectResponse{
+		ResourcePath:  request.resourcePath,
+		EndpointKind:  endpointInfo.EndpointKind,
+		EndpointLabel: endpointInfo.EndpointLabel,
+		ClientKind:    "dcr",
+		Scope:         request.scope,
+		ExpiresAt:     requestExpires.Unix(),
+		BindingState:  bindingState,
+	}
+	if cimdApp != nil {
+		response.ClientKind = "cimd"
+		response.ClientHost = cimdApp.host
+		response.ClientName = cimdApp.name
+	}
+	if redirectURL, err := url.Parse(request.redirectURI); err == nil {
+		response.RedirectHost = strings.ToLower(redirectURL.Hostname())
+		response.Loopback = isLoopbackHost(redirectURL.Hostname())
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
 func (s *Server) handleHostedConsentComplete(w http.ResponseWriter, r *http.Request) {
 	if s.hosted == nil {
 		http.NotFound(w, r)
@@ -472,6 +710,12 @@ func (s *Server) handleHostedConsentComplete(w http.ResponseWriter, r *http.Requ
 	}
 	if claims.ResourcePath != request.resourcePath {
 		oauthErr(w, http.StatusUnauthorized, "invalid_approval", "approval assertion rejected")
+		return
+	}
+	// The page's address can be edited, so somebody could send a link that
+	// names a trusted app over their own request.
+	if claims.Approved && claims.App != nil && *claims.App != consentAppOf(request) {
+		oauthErr(w, http.StatusBadRequest, "invalid_request", "the approval page showed another app")
 		return
 	}
 	if err := s.syncTokenGeneration(r.Context()); err != nil {
@@ -616,6 +860,15 @@ func (s *Server) handleHostedConsentComplete(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	if claims.Approved {
+		if err := s.recordApproval(r.Context(), request, claims.Subject); err != nil {
+			log.Printf("oauthas: record approval: %v", err)
+			releaseReservation()
+			unavailable(w)
+			return
+		}
+	}
+
 	// The first reservation wins, but revocation or a natural request expiry may
 	// have happened while the durable authorizer ran. Revalidate every state
 	// prerequisite before minting a code.
@@ -694,25 +947,29 @@ func (s *Server) handleHostedConsentComplete(w http.ResponseWriter, r *http.Requ
 // or changed document stops the approval; a transient fetch failure is
 // returned as such so the caller can answer 503.
 func (s *Server) revalidateHostedRequest(ctx context.Context, request authorizationRequest) error {
+	_, err := s.revalidateHostedRequestWithClient(ctx, request)
+	return err
+}
+
+func (s *Server) revalidateHostedRequestWithClient(ctx context.Context, request authorizationRequest) (*cimdClient, error) {
 	if !request.withinLimits() || !validPKCEChallenge(request.challenge) {
-		return errHostedRequestInvalid
+		return nil, errHostedRequestInvalid
 	}
 	resource, ok := s.authorizedResource(request.resourceRaw)
 	if !ok || resource != request.resourcePath {
-		return errHostedRequestInvalid
+		return nil, errHostedRequestInvalid
 	}
 	s.mu.RLock()
 	if request.generation == "" || request.generation != s.tokenGeneration {
 		s.mu.RUnlock()
-		return errHostedRequestInvalid
+		return nil, errHostedRequestInvalid
 	}
 	if _, ok := s.epochForLocked(resource); !ok {
 		s.mu.RUnlock()
-		return errHostedRequestInvalid
+		return nil, errHostedRequestInvalid
 	}
 	s.mu.RUnlock()
-	_, err := s.checkClientRedirect(ctx, request.clientID, request.redirectURI)
-	return err
+	return s.checkClientRedirect(ctx, request.clientID, request.redirectURI)
 }
 
 var errHostedRequestInvalid = errors.New("hosted consent request is no longer valid")

@@ -64,7 +64,7 @@ const (
 // controlCapabilities advertises the v1 resource groups this Engine build
 // serves. Absence of a route is still the downgrade signal; this list lets a
 // control plane confirm positively before it relies on a group.
-var controlCapabilities = []string{"mcp-clients", "profile-binding", "activation-snapshot", "run-correlations", "library-artifacts", "connection-evidence", "mcp-client-connections", "connection-grants", "personal-workload-connections", "subject-access", "caller-delegated-connections"}
+var controlCapabilities = []string{"mcp-clients", "profile-binding", "activation-snapshot", "run-correlations", "library-artifacts", "connection-evidence", "mcp-client-connections", "connection-grants", "personal-workload-connections", "subject-access", "caller-delegated-connections", "work-inspection-exclusions"}
 
 // controlCapabilityWorkloadClients is advertised only when this Engine can
 // actually mint workload tokens (see ConsoleAPI.workloadTokensAvailable): a
@@ -91,6 +91,9 @@ func (c *ConsoleAPI) controlCapabilities() []string {
 	}
 	if _, ok := c.store.(KnowledgeStore); ok && len(c.knowledgeKey) > 0 {
 		capabilities = append(capabilities, "knowledge-index")
+		if _, ok := c.store.(KnowledgeLifecycleStore); ok {
+			capabilities = append(capabilities, "knowledge-lifecycle")
+		}
 	}
 	if _, ok := c.libraryStore.(LibraryMemberSkillStore); ok {
 		capabilities = append(capabilities, "library-private-skills")
@@ -105,6 +108,17 @@ func (c *ConsoleAPI) controlCapabilities() []string {
 		capabilities = append(capabilities, controlCapabilityWorkloadClients)
 		if _, ok := c.store.(mcpClientLifecycleLookup); ok {
 			capabilities = append(capabilities, "linked-workload-clients")
+		}
+	}
+	// outside-write-approval: a workload client's call that carries
+	// io.synaxis/outside-write-approval parks its write tools for approval
+	// (gateway_outside_write_approval.go). Parking needs durable approvals.
+	if _, ok := c.store.(ApprovalLifecycle); ok {
+		capabilities = append(capabilities, controlCapabilityOutsideWriteApproval)
+		// approval-required-egress: the per-client egress mark and the
+		// client approval routes (egress_policy.go).
+		if _, ok := c.store.(MCPClientEgressStore); ok {
+			capabilities = append(capabilities, controlCapabilityApprovalRequiredEgress)
 		}
 	}
 	return capabilities
@@ -444,33 +458,43 @@ type controlClientLifecycleStateDTO struct {
 }
 
 func (c *ConsoleAPI) handleControlMCPClientLifecycleState(w http.ResponseWriter, r *http.Request) {
-	store, actor, failure := c.mcpClientAdministration(r)
-	if failure != nil {
-		controlWire.writeFailure(w, failure)
-		return
-	}
-	if r.Method != http.MethodGet {
-		controlWire.writeMethodNotAllowed(w, http.MethodGet)
-		return
-	}
-	lookup, ok := store.(mcpClientLifecycleLookup)
+	client, ok := c.serviceMCPClient(w, r)
 	if !ok {
-		controlWire.writeFailure(w, newConsoleFailure(http.StatusNotImplemented, controlCodeCapabilityUnavailable, "client lifecycle lookup is not supported by this store"))
-		return
-	}
-	client, found, err := lookup.LookupMCPClient(r.Context(), r.PathValue("id"))
-	if err != nil {
-		controlWire.writeFailure(w, newConsoleFailure(http.StatusServiceUnavailable, controlCodeEngineUnavailable, "client lifecycle state is temporarily unavailable"))
-		return
-	}
-	if !found || !canReadMCPClient(actor, client) {
-		controlWire.writeFailure(w, newConsoleFailure(http.StatusNotFound, controlCodeNotFound, "MCP client was not found"))
 		return
 	}
 	writeJSON(w, http.StatusOK, controlClientLifecycleStateDTO{
 		ID: client.ID, Kind: mcpClientKind(client), Subject: client.Subject,
 		Status: client.Status, Revision: client.Revision,
 	})
+}
+
+// serviceMCPClient is the client a read by the service actor names. It writes
+// the answer itself when ok is false.
+func (c *ConsoleAPI) serviceMCPClient(w http.ResponseWriter, r *http.Request) (client MCPClient, ok bool) {
+	store, actor, failure := c.mcpClientAdministration(r)
+	if failure != nil {
+		controlWire.writeFailure(w, failure)
+		return MCPClient{}, false
+	}
+	if r.Method != http.MethodGet {
+		controlWire.writeMethodNotAllowed(w, http.MethodGet)
+		return MCPClient{}, false
+	}
+	lookup, supported := store.(mcpClientLifecycleLookup)
+	if !supported {
+		controlWire.writeFailure(w, newConsoleFailure(http.StatusNotImplemented, controlCodeCapabilityUnavailable, "client lifecycle lookup is not supported by this store"))
+		return MCPClient{}, false
+	}
+	client, found, err := lookup.LookupMCPClient(r.Context(), r.PathValue("id"))
+	if err != nil {
+		controlWire.writeFailure(w, newConsoleFailure(http.StatusServiceUnavailable, controlCodeEngineUnavailable, "client lifecycle state is temporarily unavailable"))
+		return MCPClient{}, false
+	}
+	if !found || !canReadMCPClient(actor, client) {
+		controlWire.writeFailure(w, newConsoleFailure(http.StatusNotFound, controlCodeNotFound, "MCP client was not found"))
+		return MCPClient{}, false
+	}
+	return client, true
 }
 
 // controlActivationSnapshotDTO is the metadata-only projection of a client's

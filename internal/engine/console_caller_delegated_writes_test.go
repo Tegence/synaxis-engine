@@ -29,6 +29,8 @@ func TestConsoleServersCallerDelegatedWritesServiceOnly(t *testing.T) {
 			{http.MethodPatch, server, `{"displayName":"Renamed"}`},
 			{http.MethodPatch, server, `{"memberCredentials":true}`},
 			{http.MethodPatch, server, `{"connectionScope":"personal","ownerSubject":"` + actor.user + `"}`},
+			{http.MethodPost, server + "/connect", `{"managed":false}`},
+			{http.MethodPost, "/api/oauth/bundle-connect", `{"accountIds":["` + h.name + `"]}`},
 			{http.MethodPut, server + "/token", `{"token":"other-token-0123456789"}`},
 			{http.MethodPost, server + "/token", `{"token":"other-token-0123456789"}`},
 			{http.MethodDelete, server, ""},

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"time"
 )
 
 const controlCapabilityAccountWebsite = "account-linking-website"
@@ -106,6 +107,15 @@ func (c *ConsoleAPI) websiteAccountHandler(wire consoleWire, disconnect bool) ht
 				fail(http.StatusBadGateway, controlCodeEngineUnavailable, "could not save website account; refresh to check its state")
 			}
 			return
+		}
+		if (disconnect || mutation.Remove) && c.browserSignIn != nil {
+			note := "website account was disconnected"
+			if mutation.Remove {
+				note = "website account was removed"
+			}
+			revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+			defer cancel()
+			c.browserSignIn.revokeBrowserRuns(revokeCtx, actor.UserID, r.PathValue("accountId"), "", "", note)
 		}
 		if mutation.Remove {
 			w.WriteHeader(http.StatusNoContent)
